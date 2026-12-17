@@ -2,6 +2,10 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
+<!-- Política de seguridad: solo se ejecuta el script propio de esta página (por su huella SHA-256),
+     sin conexiones a otros sitios. Si cambias el código de la página, ejecuta:  node tools/actualizar-csp.mjs -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-CCD+tGZl6g9ZDgfuBlYWmh8k0X2EZlwaSr/pWc/L0Rk='; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; manifest-src 'self'; worker-src 'self'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; upgrade-insecure-requests">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Catálogo</title>
 <link rel="manifest" href="app.webmanifest">
@@ -283,7 +287,9 @@ details.common summary{cursor:pointer;font-weight:600;font-size:14px}
 <div id="toast"></div>
 <script>
 'use strict';
-const APP_VERSION = '1.1';
+// No se deja abrir dentro de un marco de otra página (protege de clics engañosos).
+if (window.top !== window.self) { document.getElementById('app').textContent = 'Esta app no se puede abrir dentro de otra página. Ábrela directamente.'; throw new Error('Catálogo: carga en marco bloqueada'); }
+const APP_VERSION = '1.2';
 
 /* ========== Utilidades ========== */
 const $ = (s, r = document) => r.querySelector(s);
@@ -339,6 +345,146 @@ const OPS = {
 };
 OPS.longtext = OPS.url = OPS.text; OPS.rating = OPS.number;
 const NOVALUE_OPS = ['empty', 'notEmpty', 'isTrue', 'isFalse'];
+
+/* ===== SEGURIDAD-INICIO =====
+   Todo lo que viene de fuera (copias .json, CSV, lo guardado en el navegador, lo que se teclea)
+   pasa por aquí antes de usarse. Las pruebas (tests/seguridad.mjs) cargan este bloque tal cual. */
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const isId = s => typeof s === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(s) && !RESERVED_KEYS.has(s);
+const safeColor = (s, i = 0) => (typeof s === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(s)) ? s : PALETTE[i % PALETTE.length];
+const own = (o, k) => o != null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+const str = (v, max = 100000) => (typeof v === 'string' ? v : typeof v === 'number' && isFinite(v) ? String(v) : '').slice(0, max);
+// Enlaces: solo http, https y mailto. Sin esquema se entiende https:// (p. ej. «www.bgg.com»).
+function safeUrl(s) {
+  s = String(s ?? '').trim(); if (!s || /[\u0000-\u001f\s]/.test(s.replace(/ /g, '%20'))) return '';
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) { if (!/^[^\s/]+\.[^\s/]+/.test(s)) return ''; s = 'https://' + s; }
+  try { const u = new URL(s); return ['http:', 'https:', 'mailto:'].includes(u.protocol) ? u.href : ''; } catch (e) { return ''; }
+}
+// Imágenes: http/https o una foto propia en data:image (png, jpeg, gif, webp, avif). Nada más.
+function safeImg(s) {
+  s = String(s ?? '').trim(); if (!s) return '';
+  if (/^data:image\/(png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i.test(s)) return s;
+  try { const u = new URL(s); return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : ''; } catch (e) { return ''; }
+}
+// CSV para Excel: lo que empieza por = + - @ (o tabulador / retorno) lleva un apóstrofo delante
+// para que Excel lo trate como texto y no como fórmula.
+function csvCell(s) {
+  s = String(s ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  return /[;"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+// Al reimportar un CSV exportado por la app, quita ese apóstrofo protector.
+const unprotectCell = s => String(s ?? '').replace(/^'(?=[=+\-@\t\r])/, '');
+function sanValue(fd, v) {
+  if (v == null || v === '') return undefined;
+  switch (fd.type) {
+    case 'text': case 'longtext': { const t = str(v); return t === '' ? undefined : t; }
+    case 'url': { const t = str(v, 2000).trim(); return t || undefined; }
+    case 'number': { const n = typeof v === 'number' ? v : num(str(v, 50)); return isFinite(n) ? n : undefined; }
+    case 'rating': { const n = typeof v === 'number' ? v : num(str(v, 10)); return isFinite(n) && n > 0 ? Math.max(0, Math.min(5, Math.round(n))) : undefined; }
+    case 'date': { const d = parseDate(str(v, 30)); return d && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : undefined; }
+    case 'bool': return typeof v === 'boolean' ? v : undefined;
+    case 'select': return isId(v) && (fd.options || []).some(o => o.id === v) ? v : undefined;
+    case 'multi': { if (!Array.isArray(v)) return undefined; const ok = [...new Set(v.filter(x => isId(x) && (fd.options || []).some(o => o.id === x)))]; return ok.length ? ok : undefined; }
+    case 'image': return safeImg(v) || undefined;
+  }
+  return undefined;
+}
+const sanDate = s => (typeof s === 'string' && s.length <= 40 && !isNaN(Date.parse(s))) ? new Date(s).toISOString() : nowISO();
+function sanSort(s, fids) {
+  const field = own(s, 'field') && (['_title', '_created', '_updated', '_random'].includes(s.field) || fids.has(s.field)) ? s.field : '_title';
+  return { field, dir: own(s, 'dir') && s.dir === -1 ? -1 : 1 };
+}
+function sanFacets(f, fields) {
+  const out = {};
+  if (!f || typeof f !== 'object') return out;
+  for (const fd of fields) {
+    if (!FACET_TYPES.includes(fd.type) || !own(f, fd.id)) continue;
+    const fc = f[fd.id]; if (!fc || typeof fc !== 'object') continue;
+    const valid = new Set(fd.type === 'bool' ? ['true', 'false'] : [...(fd.options || []).map(o => o.id), '__none']);
+    const pick = a => Array.isArray(a) ? [...new Set(a.filter(x => typeof x === 'string' && valid.has(x)))] : [];
+    const o = { inc: pick(fc.inc), exc: pick(fc.exc), mode: fc.mode === 'AND' ? 'AND' : 'OR' };
+    const min = Math.round(+fc.min); if (fd.type === 'rating' && min >= 1 && min <= 5) o.min = min;
+    out[fd.id] = o;
+  }
+  return out;
+}
+function sanNode(n, fields, depth = 0) {
+  if (!n || typeof n !== 'object' || depth > 12) return null;
+  if (n.type === 'group') {
+    const ch = Array.isArray(n.children) ? n.children.slice(0, 200).map(k => sanNode(k, fields, depth + 1)).filter(Boolean) : [];
+    return { type: 'group', op: n.op === 'OR' ? 'OR' : 'AND', not: n.not === true, children: ch };
+  }
+  if (n.type !== 'cond') return null;
+  const fd = fields.find(f => f.id === n.field) || (own(PSEUDO, n.field) ? PSEUDO[n.field] : null); if (!fd) return null;
+  const ops = OPS[fd.type] || OPS.text; const op = ops.some(o => o[0] === n.op) ? n.op : ops[0][0];
+  const opt = fd.type === 'select' || fd.type === 'multi';
+  const ids = new Set((fd.options || []).map(o => o.id));
+  const value = opt ? (Array.isArray(n.value) ? [...new Set(n.value.filter(x => typeof x === 'string' && ids.has(x)))] : []) : str(n.value, 200);
+  return { type: 'cond', field: fd.id, op, value, value2: opt ? '' : str(n.value2, 200) };
+}
+function sanCatalog(c) {
+  if (!c || typeof c !== 'object') return null;
+  const fidMap = new Map(), seenF = new Set(), fields = [];
+  for (const f of Array.isArray(c.fields) ? c.fields : []) {
+    if (!f || typeof f !== 'object') continue;
+    const id = isId(f.id) && !seenF.has(f.id) && !own(PSEUDO, f.id) ? f.id : uid(); seenF.add(id); if (!fidMap.has(f.id)) fidMap.set(f.id, id);
+    const type = own(TYPES, f.type) ? f.type : 'text';
+    const nf = { id, name: str(f.name, 200).trim() || 'Campo sin nombre', type, showOnCard: f.showOnCard === true };
+    if (type === 'select' || type === 'multi') {
+      const seenO = new Set(); nf.optMap = new Map();
+      nf.options = (Array.isArray(f.options) ? f.options : []).filter(o => o && typeof o === 'object').map((o, i) => {
+        const oid = isId(o.id) && !seenO.has(o.id) && o.id !== '__none' ? o.id : uid(); seenO.add(oid); if (!nf.optMap.has(o.id)) nf.optMap.set(o.id, oid);
+        return { id: oid, label: str(o.label, 200).trim() || 'Opción', color: safeColor(o.color, i) };
+      });
+    }
+    fields.push(nf);
+  }
+  if (!fields.length) fields.push({ id: uid(), name: 'Nombre', type: 'text', showOnCard: true });
+  const seenI = new Set(), items = [];
+  for (const it of Array.isArray(c.items) ? c.items : []) {
+    if (!it || typeof it !== 'object') continue;
+    const id = isId(it.id) && !seenI.has(it.id) ? it.id : uid(); seenI.add(id);
+    const values = {}, src = it.values && typeof it.values === 'object' ? it.values : {};
+    for (const [oldId, newId] of fidMap) {
+      if (typeof oldId !== 'string' || !own(src, oldId)) continue;
+      const fd = fields.find(f => f.id === newId); let v = src[oldId];
+      if (fd.optMap) v = fd.type === 'multi' ? (Array.isArray(v) ? v.map(x => fd.optMap.get(x) ?? x) : v) : (fd.optMap.get(v) ?? v);
+      v = sanValue(fd, v); if (!isEmpty(v)) values[newId] = v;
+    }
+    items.push({ id, created: sanDate(it.created), updated: sanDate(it.updated), values });
+  }
+  fields.forEach(f => delete f.optMap);
+  const fids = new Set(fields.map(f => f.id));
+  const st = c.settings && typeof c.settings === 'object' ? c.settings : {};
+  const settings = {};
+  if (fids.has(st.titleField)) settings.titleField = st.titleField;
+  if (fids.has(st.imageField)) settings.imageField = st.imageField;
+  const sanFilters = v => ({ search: str(v.search, 500), facets: sanFacets(v.facets, fields), adv: sanNode(v.adv, fields), advOn: v.advOn !== false, facetJoin: v.facetJoin === 'OR' ? 'OR' : 'AND' });
+  const seenV = new Set(), views = [];
+  for (const v of Array.isArray(c.views) ? c.views : []) {
+    if (!v || typeof v !== 'object') continue;
+    const id = isId(v.id) && !seenV.has(v.id) ? v.id : uid(); seenV.add(id);
+    const nv = { id, name: str(v.name, 200).trim() || 'Vista', ...sanFilters(v) };
+    if (v.sort) nv.sort = sanSort(v.sort, fids);
+    views.push(nv);
+  }
+  const u0 = c.ui && typeof c.ui === 'object' ? c.ui : {};
+  const collapsed = {};
+  if (u0.collapsed && typeof u0.collapsed === 'object') for (const id of fids) if (own(u0.collapsed, id) && u0.collapsed[id] === true) collapsed[id] = true;
+  const uiObj = { ...sanFilters(u0), sort: sanSort(u0.sort, fids), layout: ['cards', 'list', 'table'].includes(u0.layout) ? u0.layout : 'cards', collapsed };
+  return { id: isId(c.id) ? c.id : uid(), name: str(c.name, 200).trim() || 'Catálogo', icon: str(c.icon, 16).trim() || '📦', fields, items, views, settings, ui: uiObj, created: sanDate(c.created) };
+}
+function sanState(s) {
+  if (!s || typeof s !== 'object' || !Array.isArray(s.catalogs)) return null;
+  const catalogs = [], seen = new Set();
+  for (const c of s.catalogs) { const nc = sanCatalog(c); if (!nc) continue; if (seen.has(nc.id)) nc.id = uid(); seen.add(nc.id); catalogs.push(nc); }
+  if (!catalogs.length) return null;
+  const out = { version: 1, theme: ['auto', 'light', 'dark'].includes(s.theme) ? s.theme : 'auto', currentId: catalogs.some(c => c.id === s.currentId) ? s.currentId : catalogs[0].id, catalogs };
+  if (typeof s.lastBackup === 'string' && !isNaN(Date.parse(s.lastBackup))) out.lastBackup = new Date(s.lastBackup).toISOString();
+  return out;
+}
+/* ===== SEGURIDAD-FIN ===== */
 
 /* ========== Almacenamiento (IndexedDB, con localStorage de reserva) ========== */
 const Store = {
@@ -592,8 +738,8 @@ function condText(k, c) {
   let val = '';
   if (!NOVALUE_OPS.includes(k.op)) {
     if (fd.type === 'select' || fd.type === 'multi') val = (k.value || []).map(id => `«${esc(optLabel(fd, id))}»`).join(k.op === 'allOf' ? ' y ' : ', ');
-    else if (k.op === 'between') val = fd.type === 'date' ? `${fmtDate(k.value)} y ${fmtDate(k.value2)}` : `${esc(k.value)} y ${esc(k.value2)}`;
-    else if (fd.type === 'date' && k.op !== 'lastDays') val = fmtDate(k.value);
+    else if (k.op === 'between') val = fd.type === 'date' ? `${esc(fmtDate(k.value))} y ${esc(fmtDate(k.value2))}` : `${esc(k.value)} y ${esc(k.value2)}`;
+    else if (fd.type === 'date' && k.op !== 'lastDays') val = esc(fmtDate(k.value));
     else val = fd.type === 'number' || fd.type === 'rating' || k.op === 'lastDays' ? esc(k.value) : `«${esc(k.value)}»`;
   }
   return `<span class="ct">${esc(fd.name)} ${esc(opLabel(fd.type, k.op))} ${val}</span>`;
@@ -639,7 +785,7 @@ function activeCount() {
 }
 function filterSig(o) { return JSON.stringify([o.search || '', o.facets || {}, o.advOn === false ? null : (o.adv || null), o.facetJoin || 'AND']); }
 function cleanFacets(f) { const o = {}; for (const [k, v] of Object.entries(f || {})) if (facetActive(v)) o[k] = v; return o; }
-function seg(act, val, label, cur, extra = '') { return `<button class="${cur === val ? 'on' : ''}" data-act="${act}" data-v="${val}" ${extra}>${label}</button>`; }
+function seg(act, val, label, cur, extra = '') { return `<button class="${esc(cur === val ? 'on' : '')}" data-act="${esc(act)}" data-v="${esc(val)}" ${extra}>${label}</button>`; }
 
 function renderSide() {
   const c = cat(), u = ui();
@@ -647,7 +793,7 @@ function renderSide() {
   const curSig = filterSig({ ...u, facets: cleanFacets(u.facets), adv: prune(u.adv, c) });
   let h = `<div class="side-head"><b>Filtros</b><span class="spacer"></span>${activeCount() ? '<button class="link" data-act="clear-all">Quitar todos</button>' : ''}<button class="icon-btn sm only-mobile" data-act="drawer">✕</button></div>`;
   h += `<section class="sec"><div class="sec-t">📌 Vistas guardadas</div>` +
-    (c.views.length ? c.views.map(v => `<div class="view-row"><button class="view ${filterSig({ ...v, facets: cleanFacets(v.facets), adv: prune(v.adv, c) }) === curSig ? 'on' : ''}" data-act="apply-view" data-id="${v.id}">${esc(v.name)}</button><button class="x" data-act="ren-view" data-id="${v.id}" title="Renombrar">✎</button><button class="x" data-act="del-view" data-id="${v.id}" title="Borrar">✕</button></div>`).join('') : '<div class="muted small">Guarda una combinación de filtros para volver a ella con un toque.</div>') +
+    (c.views.length ? c.views.map(v => `<div class="view-row"><button class="view ${filterSig({ ...v, facets: cleanFacets(v.facets), adv: prune(v.adv, c) }) === curSig ? 'on' : ''}" data-act="apply-view" data-id="${esc(v.id)}">${esc(v.name)}</button><button class="x" data-act="ren-view" data-id="${esc(v.id)}" title="Renombrar">✎</button><button class="x" data-act="del-view" data-id="${esc(v.id)}" title="Borrar">✕</button></div>`).join('') : '<div class="muted small">Guarda una combinación de filtros para volver a ella con un toque.</div>') +
     `<div style="margin-top:6px"><button class="btn sm ghost" data-act="save-view" ${activeCount() ? '' : 'disabled'}>＋ Guardar filtros actuales</button></div></section>`;
   const hasAdv = countConds(u.adv, c) > 0;
   h += `<section class="sec"><div class="sec-t">⚙️ Filtro avanzado · Y / O / NO</div>` +
@@ -668,22 +814,22 @@ function renderFacet(fd, c, u) {
   let body = '';
   if (!col) {
     if (fd.type === 'rating') {
-      body = `<div class="chips">` + [1, 2, 3, 4, 5].map(n => { const cnt = sub.filter(it => (+getVal(it, fd) || 0) >= n).length; return `<button class="chip ${fc.min === n ? 'inc' : ''} ${cnt ? '' : 'zero'}" style="--c:#c28a1e" data-act="facet-min" data-f="${fd.id}" data-v="${n}">${n}★ o más <span class="cnt">${cnt}</span></button>`; }).join('') + `</div>`;
+      body = `<div class="chips">` + [1, 2, 3, 4, 5].map(n => { const cnt = sub.filter(it => (+getVal(it, fd) || 0) >= n).length; return `<button class="chip ${fc.min === n ? 'inc' : ''} ${cnt ? '' : 'zero'}" style="--c:#c28a1e" data-act="facet-min" data-f="${esc(fd.id)}" data-v="${esc(n)}">${n}★ o más <span class="cnt">${cnt}</span></button>`; }).join('') + `</div>`;
     } else {
       const opts = [...facetOpts(fd)]; if (fd.type !== 'bool') opts.push({ id: '__none', label: '(sin valor)', color: '#8a8f8c' });
       const rows = opts.map(o => {
         const cnt = sub.filter(it => hasOpt(it, fd, o.id)).length;
         const st = fc.inc?.includes(o.id) ? 'inc' : fc.exc?.includes(o.id) ? 'exc' : '';
         if (o.id === '__none' && !cnt && !st) return '';
-        return `<button class="chip ${st} ${!cnt && !st ? 'zero' : ''}" style="--c:${o.color || 'var(--accent)'}" data-act="facet" data-f="${fd.id}" data-v="${o.id}" title="${st === 'inc' ? 'Incluido · toca para excluir' : st === 'exc' ? 'Excluido · toca para quitar' : 'Toca para incluir'}">${st === 'exc' ? 'NO ' : ''}<i class="dot"></i>${esc(o.label)} <span class="cnt">${cnt}</span></button>`;
+        return `<button class="chip ${st} ${!cnt && !st ? 'zero' : ''}" style="--c:${o.color === 'var(--accent)' ? o.color : safeColor(o.color)}" data-act="facet" data-f="${esc(fd.id)}" data-v="${esc(o.id)}" title="${esc(st === 'inc' ? 'Incluido · toca para excluir' : st === 'exc' ? 'Excluido · toca para quitar' : 'Toca para incluir')}">${st === 'exc' ? 'NO ' : ''}<i class="dot"></i>${esc(o.label)} <span class="cnt">${cnt}</span></button>`;
       }).filter(Boolean);
       const many = rows.length > 14 && !EXPANDED.has(fd.id);
-      body = `<div class="chips">${(many ? rows.slice(0, 12) : rows).join('')}${many ? `<button class="link" data-act="expand" data-f="${fd.id}">ver ${rows.length - 12} más</button>` : ''}</div>`;
-      if (fd.type === 'multi' && (fc.inc?.length || 0) > 1) body += `<div class="mode">Que tenga <span class="seg xs">${seg('facet-mode', 'OR', 'alguna (O)', fc.mode || 'OR', `data-f="${fd.id}"`)}${seg('facet-mode', 'AND', 'todas (Y)', fc.mode || 'OR', `data-f="${fd.id}"`)}</span></div>`;
+      body = `<div class="chips">${(many ? rows.slice(0, 12) : rows).join('')}${many ? `<button class="link" data-act="expand" data-f="${esc(fd.id)}">ver ${rows.length - 12} más</button>` : ''}</div>`;
+      if (fd.type === 'multi' && (fc.inc?.length || 0) > 1) body += `<div class="mode">Que tenga <span class="seg xs">${seg('facet-mode', 'OR', 'alguna (O)', fc.mode || 'OR', `data-f="${esc(fd.id)}"`)}${seg('facet-mode', 'AND', 'todas (Y)', fc.mode || 'OR', `data-f="${esc(fd.id)}"`)}</span></div>`;
       if (fd.type === 'select' && (fc.inc?.length || 0) > 1) body += `<div class="note">Se combinan con <b>O</b>: una ficha solo tiene un valor en este campo.</div>`;
     }
   }
-  return `<section class="sec"><div class="sec-t click" data-act="collapse" data-f="${fd.id}">${TYPES[fd.type].icon} ${esc(fd.name)}${nAct ? ` <span class="tag solid" style="font-size:10px;padding:0 6px">${nAct}</span>` : ''}${nAct ? `<button class="x" data-act="clear-facet" data-f="${fd.id}" title="Quitar">✕</button>` : ''}<span class="arrow">${col ? '▸' : '▾'}</span></div>${body}</section>`;
+  return `<section class="sec"><div class="sec-t click" data-act="collapse" data-f="${esc(fd.id)}">${TYPES[fd.type].icon} ${esc(fd.name)}${nAct ? ` <span class="tag solid" style="font-size:10px;padding:0 6px">${nAct}</span>` : ''}${nAct ? `<button class="x" data-act="clear-facet" data-f="${esc(fd.id)}" title="Quitar">✕</button>` : ''}<span class="arrow">${col ? '▸' : '▾'}</span></div>${body}</section>`;
 }
 const EXPANDED = new Set();
 
@@ -692,9 +838,9 @@ function activeChips() {
   if (u.search.trim()) out.push(`<span class="achip"><span>🔍 «${esc(u.search.trim())}»</span><button class="x" data-act="rm" data-k="search">✕</button></span>`);
   for (const fd of c.fields) {
     const fc = u.facets[fd.id]; if (!facetActive(fc) || !FACET_TYPES.includes(fd.type)) continue;
-    if (fd.type === 'rating') { out.push(`<span class="achip"><span>${esc(fd.name)} ≥ ${fc.min}★</span><button class="x" data-act="rm" data-k="min" data-f="${fd.id}">✕</button></span>`); continue; }
-    if (fc.inc?.length) { const j = fc.mode === 'AND' && fd.type === 'multi' ? ' <b>Y</b> ' : ' <b>O</b> '; out.push(`<span class="achip"><span>${esc(fd.name)}: ${fc.inc.map(id => esc(optLabel(fd, id))).join(j)}</span><button class="x" data-act="rm" data-k="inc" data-f="${fd.id}">✕</button></span>`); }
-    for (const id of fc.exc || []) out.push(`<span class="achip exc"><span><b>NO</b> ${esc(fd.name)}: ${esc(optLabel(fd, id))}</span><button class="x" data-act="rm" data-k="exc" data-f="${fd.id}" data-v="${id}">✕</button></span>`);
+    if (fd.type === 'rating') { out.push(`<span class="achip"><span>${esc(fd.name)} ≥ ${esc(+fc.min || 0)}★</span><button class="x" data-act="rm" data-k="min" data-f="${esc(fd.id)}">✕</button></span>`); continue; }
+    if (fc.inc?.length) { const j = fc.mode === 'AND' && fd.type === 'multi' ? ' <b>Y</b> ' : ' <b>O</b> '; out.push(`<span class="achip"><span>${esc(fd.name)}: ${fc.inc.map(id => esc(optLabel(fd, id))).join(j)}</span><button class="x" data-act="rm" data-k="inc" data-f="${esc(fd.id)}">✕</button></span>`); }
+    for (const id of fc.exc || []) out.push(`<span class="achip exc"><span><b>NO</b> ${esc(fd.name)}: ${esc(optLabel(fd, id))}</span><button class="x" data-act="rm" data-k="exc" data-f="${esc(fd.id)}" data-v="${esc(id)}">✕</button></span>`);
   }
   const facetN = out.length - (u.search.trim() ? 1 : 0);
   if (u.facetJoin === 'OR' && facetN > 1) out.push(`<span class="joinnote">· filtros de campo combinados con <b>O</b></span>`);
@@ -704,15 +850,15 @@ function activeChips() {
 function starsHTML(n) { n = +n || 0; return `<span class="stars">${'★'.repeat(n)}<span class="off">${'★'.repeat(5 - n)}</span></span>`; }
 function valueHTML(it, f, interactive) {
   const v = getVal(it, f);
-  const qf = (id) => interactive ? `data-act="quick" data-f="${f.id}" data-v="${id}" title="Filtrar por esto"` : '';
+  const qf = (id) => interactive ? `data-act="quick" data-f="${esc(f.id)}" data-v="${esc(id)}" title="Filtrar por esto"` : '';
   const tagEl = interactive ? 'button' : 'span';
   switch (f.type) {
-    case 'select': { const o = optOf(f, v); return o ? `<${tagEl} class="tag" style="--c:${o.color}" ${qf(o.id)}>${esc(o.label)}</${tagEl}>` : ''; }
-    case 'multi': return (v || []).map(id => optOf(f, id)).filter(Boolean).map(o => `<${tagEl} class="tag" style="--c:${o.color}" ${qf(o.id)}>${esc(o.label)}</${tagEl}>`).join(' ');
+    case 'select': { const o = optOf(f, v); return o ? `<${tagEl} class="tag" style="--c:${safeColor(o.color)}" ${qf(o.id)}>${esc(o.label)}</${tagEl}>` : ''; }
+    case 'multi': return (v || []).map(id => optOf(f, id)).filter(Boolean).map(o => `<${tagEl} class="tag" style="--c:${safeColor(o.color)}" ${qf(o.id)}>${esc(o.label)}</${tagEl}>`).join(' ');
     case 'bool': return v ? '✅ Sí' : '— No';
     case 'rating': return +v ? starsHTML(v) : '';
-    case 'url': return v ? `<a href="${esc(v)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(String(v).replace(/^https?:\/\/(www\.)?/, '').slice(0, 60))}</a>` : '';
-    case 'image': return v ? `<img src="${esc(v)}" style="max-width:100%;max-height:220px;border-radius:10px" alt="">` : '';
+    case 'url': { if (!v) return ''; const href = safeUrl(v), txt = esc(String(v).replace(/^https?:\/\/(www\.)?/, '').slice(0, 60)); return href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${txt}</a>` : `<span title="Enlace no permitido (solo http, https o mailto)">${txt}</span>`; }
+    case 'image': { const src = safeImg(v); return src ? `<img src="${esc(src)}" style="max-width:100%;max-height:220px;border-radius:10px" alt="">` : ''; }
     case 'date': return esc(fmtDate(v));
     case 'number': return isEmpty(v) ? '' : esc(fmtN(v));
     default: return esc(v ?? '');
@@ -740,12 +886,12 @@ function renderMain() {
   const c = cat(), u = ui(), tf = titleField(c), img = imageField(c);
   const sortOpts = [['_title', `${tf ? tf.name : 'Título'}`], ...sortableFields(c).map(f => [f.id, f.name]), ['_created', 'Fecha de alta'], ['_updated', 'Última modificación'], ['_random', '🎲 Aleatorio']];
   let h = `<div class="bar">
-    <div class="count"><b>${R.items.length}</b> de ${c.items.length}</div><span class="spacer"></span>
+    <div class="count"><b>${+R.items.length}</b> de ${+c.items.length}</div><span class="spacer"></span>
     <button class="btn sm ghost" data-act="random" title="Elegir una ficha al azar entre las filtradas" ${R.items.length ? '' : 'disabled'}>🎲<span class="hide-sm"> Al azar</span></button>
     <button class="btn sm ghost" data-act="stats" title="Resumen">📊<span class="hide-sm"> Resumen</span></button>
-    <select id="sort" class="sel" title="Ordenar por">${sortOpts.map(([v, l]) => `<option value="${v}" ${u.sort.field === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+    <select id="sort" class="sel" title="Ordenar por">${sortOpts.map(([v, l]) => `<option value="${esc(v)}" ${u.sort.field === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
     <button class="icon-btn sm" data-act="sort-dir" title="Invertir orden">${u.sort.dir > 0 ? '↑' : '↓'}</button>
-    <div class="seg xs">${[['cards', '▦', 'Tarjetas'], ['list', '☰', 'Lista'], ['table', '▤', 'Tabla']].map(([l, i, t]) => `<button class="${u.layout === l ? 'on' : ''}" data-act="layout" data-v="${l}" title="${t}">${i}</button>`).join('')}</div>
+    <div class="seg xs">${[['cards', '▦', 'Tarjetas'], ['list', '☰', 'Lista'], ['table', '▤', 'Tabla']].map(([l, i, t]) => `<button class="${esc(u.layout === l ? 'on' : '')}" data-act="layout" data-v="${esc(l)}" title="${esc(t)}">${i}</button>`).join('')}</div>
   </div>`;
   const chips = activeChips();
   if (chips.length) h += `<div class="active">${chips.join('')}</div>`;
@@ -757,11 +903,11 @@ function renderMain() {
     const items = R.items.slice(0, LIMIT);
     if (u.layout === 'table') {
       const cols = [tf, ...c.fields.filter(f => f !== tf && !['image', 'longtext'].includes(f.type))].filter(Boolean);
-      h += `<div class="tbl-wrap"><table class="tbl"><thead><tr>${cols.map(f => { const sf = f === tf ? '_title' : f.id; return `<th data-act="sort-col" data-f="${sf}">${esc(f.name)}${u.sort.field === sf ? (u.sort.dir > 0 ? ' ▲' : ' ▼') : ''}</th>`; }).join('')}</tr></thead><tbody>${items.map(it => `<tr data-act="open" data-id="${it.id}">${cols.map(f => `<td>${f === tf ? `<b>${esc(titleOf(it, c))}</b>` : valueHTML(it, f, false)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+      h += `<div class="tbl-wrap"><table class="tbl"><thead><tr>${cols.map(f => { const sf = f === tf ? '_title' : f.id; return `<th data-act="sort-col" data-f="${esc(sf)}">${esc(f.name)}${u.sort.field === sf ? (u.sort.dir > 0 ? ' ▲' : ' ▼') : ''}</th>`; }).join('')}</tr></thead><tbody>${items.map(it => `<tr data-act="open" data-id="${esc(it.id)}">${cols.map(f => `<td>${f === tf ? `<b>${esc(titleOf(it, c))}</b>` : valueHTML(it, f, false)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     } else if (u.layout === 'list') {
-      h += `<div class="list">${items.map(it => { const src = img && getVal(it, img); return `<div class="lrow" data-act="open" data-id="${it.id}">${src ? `<img loading="lazy" src="${esc(src)}" alt="">` : ''}<div class="lt">${esc(titleOf(it, c))}</div>${metaHTML(it, c)}</div>`; }).join('')}</div>`;
+      h += `<div class="list">${items.map(it => { const src = img && safeImg(getVal(it, img)); return `<div class="lrow" data-act="open" data-id="${esc(it.id)}">${src ? `<img loading="lazy" src="${esc(src)}" alt="">` : ''}<div class="lt">${esc(titleOf(it, c))}</div>${metaHTML(it, c)}</div>`; }).join('')}</div>`;
     } else {
-      h += `<div class="grid">${items.map(it => { const src = img && getVal(it, img); return `<article class="card" data-act="open" data-id="${it.id}">${src ? `<div class="thumb"><img loading="lazy" src="${esc(src)}" alt=""></div>` : ''}<div class="cb"><h3>${esc(titleOf(it, c))}</h3>${metaHTML(it, c)}</div></article>`; }).join('')}</div>`;
+      h += `<div class="grid">${items.map(it => { const src = img && safeImg(getVal(it, img)); return `<article class="card" data-act="open" data-id="${esc(it.id)}">${src ? `<div class="thumb"><img loading="lazy" src="${esc(src)}" alt=""></div>` : ''}<div class="cb"><h3>${esc(titleOf(it, c))}</h3>${metaHTML(it, c)}</div></article>`; }).join('')}</div>`;
     }
     if (R.items.length > LIMIT) h += `<button class="btn more" data-act="more">Mostrar más (quedan ${R.items.length - LIMIT})</button>`;
   }
@@ -782,11 +928,11 @@ function closeModal() { const k = MODAL; $('#modal-root').innerHTML = ''; MODAL 
 function dialog({ title, msg = '', inputs = null, buttons = [{ label: 'Cancelar', value: null, cls: 'ghost' }, { label: 'Aceptar', value: true, cls: 'primary' }] }) {
   return new Promise(res => {
     const root = $('#dlg-root');
-    root.innerHTML = `<div class="modal-bg dlg"><div class="modal sm" role="dialog"><h3>${esc(title)}</h3>${msg ? `<div class="dmsg">${msg}</div>` : ''}${inputs ? inputs.map((f, i) => `${f.label ? `<label class="lbl">${esc(f.label)}</label>` : ''}<input class="inp" data-dlg="${i}" value="${esc(f.value ?? '')}" placeholder="${esc(f.placeholder || '')}">`).join('') : ''}<div class="mfoot">${buttons.map((b, i) => `<button class="btn ${b.cls || ''}" data-dlgb="${i}">${b.label}</button>`).join('')}</div></div></div>`;
+    root.innerHTML = `<div class="modal-bg dlg"><div class="modal sm" role="dialog"><h3>${esc(title)}</h3>${msg ? `<div class="dmsg">${msg}</div>` : ''}${inputs ? inputs.map((f, i) => `${f.label ? `<label class="lbl">${esc(f.label)}</label>` : ''}<input class="inp" data-dlg="${esc(i)}" value="${esc(f.value ?? '')}" placeholder="${esc(f.placeholder || '')}">`).join('') : ''}<div class="mfoot">${buttons.map((b, i) => `<button class="btn ${b.cls || ''}" data-dlgb="${esc(i)}">${b.label}</button>`).join('')}</div></div></div>`;
     const bg = root.firstElementChild;
     const finish = b => {
       let out = b ? b.value : null;
-      if (inputs && out !== null && out !== false) { out = {}; inputs.forEach((f, i) => out[f.k] = $(`[data-dlg="${i}"]`, root).value); }
+      if (inputs && out !== null && out !== false) { out = {}; inputs.forEach((f, i) => out[f.k] = $(`[data-dlg="${CSS.escape(String(i))}"]`, root).value); }
       root.innerHTML = ''; root.onkeydown = null; res(out);
     };
     bg.addEventListener('click', e => { if (e.target === bg) return finish(null); const bb = e.target.closest('[data-dlgb]'); if (bb) finish(buttons[+bb.dataset.dlgb]); });
@@ -797,7 +943,8 @@ function dialog({ title, msg = '', inputs = null, buttons = [{ label: 'Cancelar'
 const confirmDlg = (title, msg, ok = 'Borrar') => dialog({ title, msg, buttons: [{ label: 'Cancelar', value: false, cls: 'ghost' }, { label: ok, value: true, cls: 'danger' }] });
 function toast(msg, action) {
   const t = $('#toast');
-  t.innerHTML = `<span>${msg}</span>${action ? `<button class="lnk" id="toast-act">${action.label}</button>` : ''}`;
+  t.replaceChildren(); const sp = document.createElement('span'); sp.textContent = msg; t.append(sp);
+  if (action) { const b = document.createElement('button'); b.className = 'lnk'; b.id = 'toast-act'; b.textContent = action.label; t.append(b); }
   t.classList.add('show');
   if (action) $('#toast-act').onclick = () => { action.fn(); t.classList.remove('show'); };
   clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), action ? 7000 : 2600);
@@ -817,10 +964,10 @@ function openDetail(id, opts = {}) {
   }).join('');
   const nav = opts.random ? `<span class="pill">🎲 Elegido al azar entre ${R.items.length}</span>` : idx >= 0 ? `<button class="icon-btn sm" data-act="det-nav" data-v="-1" ${idx <= 0 ? 'disabled' : ''} title="Anterior">‹</button><span class="muted small">${idx + 1} / ${R.items.length}</span><button class="icon-btn sm" data-act="det-nav" data-v="1" ${idx >= R.items.length - 1 ? 'disabled' : ''} title="Siguiente">›</button>` : '';
   openModal(`<div class="mhead"><div class="nav">${nav}</div>${X}</div>
-    ${img && getVal(it, img) ? `<img class="dimg" src="${esc(getVal(it, img))}" alt="">` : ''}
+    ${img && safeImg(getVal(it, img)) ? `<img class="dimg" src="${esc(safeImg(getVal(it, img)))}" alt="">` : ''}
     <h2 class="dtitle">${esc(titleOf(it, c))}</h2>
     <div>${rows || '<p class="muted">Sin más datos.</p>'}</div>
-    <p class="muted xs">Toca una etiqueta para filtrar por ella · Alta: ${fmtDT(it.created)} · Modificado: ${fmtDT(it.updated)}</p>
+    <p class="muted xs">Toca una etiqueta para filtrar por ella · Alta: ${esc(fmtDT(it.created))} · Modificado: ${esc(fmtDT(it.updated))}</p>
     <div class="mfoot">${opts.random ? '<button class="btn" data-act="random">🎲 Otro</button>' : ''}<button class="btn ghost danger-t" data-act="det-del">🗑 Borrar</button><button class="btn ghost" data-act="det-dup">⧉ Duplicar</button><button class="btn primary" data-act="det-edit">✏️ Editar</button></div>`, { kind: 'detail' });
 }
 
@@ -846,7 +993,7 @@ function renderEditor() {
     <div class="mfoot">${ED.id ? '' : '<button class="btn ghost" data-act="ed-save" data-v="again">Guardar y añadir otra</button>'}<button class="btn ghost" data-act="close">Cancelar</button><button class="btn primary" data-act="ed-save">Guardar</button></div>`, { kind: 'editor' });
 }
 function edFieldHTML(fd) {
-  const v = ED.values[fd.id]; const a = `data-f="${fd.id}"`; let w = '';
+  const v = ED.values[fd.id]; const a = `data-f="${esc(fd.id)}"`; let w = '';
   switch (fd.type) {
     case 'text': w = `<input class="inp" data-in="ed-v" ${a} value="${esc(v ?? '')}">`; break;
     case 'url': w = `<input class="inp" type="url" inputmode="url" placeholder="https://…" data-in="ed-v" ${a} value="${esc(v ?? '')}">`; break;
@@ -854,32 +1001,34 @@ function edFieldHTML(fd) {
     case 'number': w = `<input class="inp" inputmode="decimal" data-in="ed-v" ${a} value="${esc(isEmpty(v) ? '' : String(v).replace('.', ','))}" style="max-width:180px">`; break;
     case 'date': w = `<div class="row gap"><input class="inp" type="date" data-in="ed-v" ${a} value="${esc(v ?? '')}" style="max-width:200px"><button class="btn sm ghost" data-act="ed-today" ${a}>Hoy</button></div>`; break;
     case 'bool': w = `<div class="seg">${seg('ed-bool', 'true', 'Sí', v === true ? 'true' : v === false ? 'false' : '', a)}${seg('ed-bool', 'false', 'No', v === true ? 'true' : v === false ? 'false' : '', a)}</div>`; break;
-    case 'rating': w = `<div class="starsin">${[1, 2, 3, 4, 5].map(n => `<button class="${(+v || 0) >= n ? 'on' : ''}" data-act="ed-star" ${a} data-v="${n}">★</button>`).join('')}${+v ? `<button class="link" data-act="ed-star" ${a} data-v="0" style="font-size:13px;margin-left:8px">quitar</button>` : ''}</div>`; break;
+    case 'rating': w = `<div class="starsin">${[1, 2, 3, 4, 5].map(n => `<button class="${esc((+v || 0) >= n ? 'on' : '')}" data-act="ed-star" ${a} data-v="${esc(n)}">★</button>`).join('')}${+v ? `<button class="link" data-act="ed-star" ${a} data-v="0" style="font-size:13px;margin-left:8px">quitar</button>` : ''}</div>`; break;
     case 'select': case 'multi': {
       const sel = fd.type === 'multi' ? (v || []) : (v ? [v] : []);
-      w = `<div class="chips">${(fd.options || []).map(o => `<button class="chip ${sel.includes(o.id) ? 'inc' : ''}" style="--c:${o.color}" data-act="ed-opt" ${a} data-v="${o.id}"><i class="dot"></i>${esc(o.label)}</button>`).join('')}</div>
-        <div class="newopt"><input class="inp sm" placeholder="＋ Nueva opción…" data-newopt="${fd.id}"><button class="btn sm" data-act="ed-newopt" ${a}>Añadir</button></div>`;
+      w = `<div class="chips">${(fd.options || []).map(o => `<button class="chip ${sel.includes(o.id) ? 'inc' : ''}" style="--c:${safeColor(o.color)}" data-act="ed-opt" ${a} data-v="${esc(o.id)}"><i class="dot"></i>${esc(o.label)}</button>`).join('')}</div>
+        <div class="newopt"><input class="inp sm" placeholder="＋ Nueva opción…" data-newopt="${esc(fd.id)}"><button class="btn sm" data-act="ed-newopt" ${a}>Añadir</button></div>`;
       break;
     }
-    case 'image': w = `<div class="imgbox">${v ? `<img src="${esc(v)}" alt="">` : ''}<div class="col"><label class="btn sm" style="align-self:flex-start">📷 Elegir foto o hacerla<input type="file" accept="image/*" data-ch="ed-img" ${a} hidden></label><input class="inp sm" placeholder="…o pega la dirección (URL) de una imagen" data-in="ed-v" ${a} value="${esc(v && !String(v).startsWith('data:') ? v : '')}">${v ? `<button class="link" data-act="ed-clear" ${a} style="align-self:flex-start">Quitar imagen</button>` : ''}</div></div>`; break;
+    case 'image': w = `<div class="imgbox">${safeImg(v) ? `<img src="${esc(safeImg(v))}" alt="">` : ''}<div class="col"><label class="btn sm" style="align-self:flex-start">📷 Elegir foto o hacerla<input type="file" accept="image/*" data-ch="ed-img" ${a} hidden></label><input class="inp sm" placeholder="…o pega la dirección (URL) de una imagen" data-in="ed-v" ${a} value="${esc(v && !String(v).startsWith('data:') ? v : '')}">${v ? `<button class="link" data-act="ed-clear" ${a} style="align-self:flex-start">Quitar imagen</button>` : ''}</div></div>`; break;
   }
   const hint = fd.type === 'multi' ? ' <span class="muted xs">(puedes marcar varias)</span>' : '';
-  return `<div class="fld" id="fld-${fd.id}"><label class="lbl">${TYPES[fd.type].icon} ${esc(fd.name)}${hint}</label>${w}</div>`;
+  return `<div class="fld" id="fld-${esc(fd.id)}"><label class="lbl">${TYPES[fd.type].icon} ${esc(fd.name)}${hint}</label>${w}</div>`;
 }
-function rerenderField(fid) { const fd = cat().fields.find(f => f.id === fid); const el = $('#fld-' + fid); if (fd && el) el.outerHTML = edFieldHTML(fd); }
+function rerenderField(fid) { const fd = cat().fields.find(f => f.id === fid); const el = document.getElementById('fld-' + fid); if (fd && el) el.outerHTML = edFieldHTML(fd); }
 function edAddOption(fid) {
-  const c = cat(), fd = c.fields.find(f => f.id === fid); const inp = $(`[data-newopt="${fid}"]`); const label = inp?.value.trim(); if (!label) return;
+  const c = cat(), fd = c.fields.find(f => f.id === fid); const inp = $(`[data-newopt="${CSS.escape(String(fid))}"]`); const label = inp?.value.trim(); if (!label) return;
   const o = ensureOpt(fd, label);
   if (fd.type === 'multi') { const s = new Set(ED.values[fid] || []); s.add(o.id); ED.values[fid] = [...s]; } else ED.values[fid] = o.id;
-  persist(); rerenderField(fid); $(`[data-newopt="${fid}"]`)?.focus();
+  persist(); rerenderField(fid); $(`[data-newopt="${CSS.escape(String(fid))}"]`)?.focus();
 }
 function edSave(again) {
-  const c = cat(), vals = {};
+  const c = cat(), vals = {}; let badImg = false;
   for (const fd of c.fields) {
     let v = ED.values[fd.id];
     if (fd.type === 'number') { v = isEmpty(v) ? undefined : (typeof v === 'number' ? v : num(v)); if (isNaN(v)) v = undefined; }
     if (typeof v === 'string') v = v.trim();
     if (fd.type === 'rating' && !+v) v = undefined;
+    const raw = v; v = sanValue(fd, v);
+    if (fd.type === 'image' && !isEmpty(raw) && isEmpty(v)) badImg = true;
     if (!isEmpty(v)) vals[fd.id] = v;
   }
   const now = nowISO();
@@ -887,8 +1036,9 @@ function edSave(again) {
   if (ED.id) { it = c.items.find(x => x.id === ED.id); it.values = vals; it.updated = now; }
   else { it = { id: uid(), created: now, updated: now, values: vals }; c.items.push(it); }
   saveNow(); refresh();
-  if (again) { toast('✔️ Guardada. Añade la siguiente.'); openEditor(null); }
-  else { toast('✔️ Ficha guardada'); openDetail(it.id); }
+  const warn = badImg ? ' · ⚠️ La dirección de la imagen no era válida (usa https://…) y no se ha guardado' : '';
+  if (again) { toast('✔️ Guardada. Añade la siguiente.' + warn); openEditor(null); }
+  else { toast('✔️ Ficha guardada' + warn); openDetail(it.id); }
 }
 
 /* ---------- Constructor de filtro avanzado ---------- */
@@ -914,12 +1064,12 @@ function advLiveHTML() { const c = cat(), u = ui(); const n = advCount(); return
 function updateAdvLive() { const el = $('#adv-live'); if (el) el.innerHTML = advLiveHTML(); refresh(); }
 function groupHTML(g, path, depth) {
   return `<div class="grp d${depth % 4}">
-    <div class="grp-h"><button class="tog ${g.not ? 'on' : ''}" data-act="adv-not" data-p="${path}" title="Invertir el grupo">NO</button>
+    <div class="grp-h"><button class="tog ${g.not ? 'on' : ''}" data-act="adv-not" data-p="${esc(path)}" title="Invertir el grupo">NO</button>
       <span class="lab">${depth ? 'Grupo: ' : ''}cumplir</span>
-      <span class="seg xs">${['AND', 'OR'].map(o => `<button class="${g.op === o ? 'on' : ''}" data-act="adv-op" data-p="${path}" data-v="${o}">${o === 'AND' ? 'TODAS (Y)' : 'ALGUNA (O)'}</button>`).join('')}</span>
-      <span class="spacer"></span>${path ? `<button class="x" data-act="adv-del" data-p="${path}" title="Borrar grupo">✕ grupo</button>` : ''}</div>
+      <span class="seg xs">${['AND', 'OR'].map(o => `<button class="${esc(g.op === o ? 'on' : '')}" data-act="adv-op" data-p="${esc(path)}" data-v="${esc(o)}">${o === 'AND' ? 'TODAS (Y)' : 'ALGUNA (O)'}</button>`).join('')}</span>
+      <span class="spacer"></span>${path ? `<button class="x" data-act="adv-del" data-p="${esc(path)}" title="Borrar grupo">✕ grupo</button>` : ''}</div>
     <div class="grp-b">${g.children.map((k, i) => (i ? `<div class="joiner">${g.op === 'OR' ? 'O' : 'Y'}</div>` : '') + (k.type === 'group' ? groupHTML(k, path + '.' + i, depth + 1) : condHTML(k, path + '.' + i))).join('') || '<div class="muted small">Grupo vacío</div>'}</div>
-    <div class="grp-f"><button class="btn sm ghost" data-act="adv-add" data-p="${path}" data-v="cond">＋ Condición</button><button class="btn sm ghost" data-act="adv-add" data-p="${path}" data-v="group">＋ Grupo ( )</button></div>
+    <div class="grp-f"><button class="btn sm ghost" data-act="adv-add" data-p="${esc(path)}" data-v="cond">＋ Condición</button><button class="btn sm ghost" data-act="adv-add" data-p="${esc(path)}" data-v="group">＋ Grupo ( )</button></div>
   </div>`;
 }
 function condHTML(k, p) {
@@ -928,19 +1078,19 @@ function condHTML(k, p) {
   const ops = OPS[fd.type] || OPS.text;
   let val = '';
   if (!NOVALUE_OPS.includes(k.op)) {
-    if (fd.type === 'select' || fd.type === 'multi') val = `<div class="chips">${(fd.options || []).map(o => `<button class="chip ${(k.value || []).includes(o.id) ? 'inc' : ''}" style="--c:${o.color}" data-act="adv-val" data-p="${p}" data-v="${o.id}"><i class="dot"></i>${esc(o.label)}</button>`).join('') || '<span class="muted small">Este campo aún no tiene opciones</span>'}</div>`;
+    if (fd.type === 'select' || fd.type === 'multi') val = `<div class="chips">${(fd.options || []).map(o => `<button class="chip ${(k.value || []).includes(o.id) ? 'inc' : ''}" style="--c:${safeColor(o.color)}" data-act="adv-val" data-p="${esc(p)}" data-v="${esc(o.id)}"><i class="dot"></i>${esc(o.label)}</button>`).join('') || '<span class="muted small">Este campo aún no tiene opciones</span>'}</div>`;
     else {
       const t = fd.type === 'date' && k.op !== 'lastDays' ? 'date' : 'text';
       const im = ['number', 'rating'].includes(fd.type) || k.op === 'lastDays' ? 'inputmode="decimal"' : '';
-      val = `<input type="${t}" ${im} data-in="adv-v" data-p="${p}" data-k="value" value="${esc(k.value ?? '')}" placeholder="${fd.type === 'rating' ? '1-5' : k.op === 'lastDays' ? 'días' : 'valor'}">`;
-      if (k.op === 'between') val += ` y <input type="${t}" ${im} data-in="adv-v" data-p="${p}" data-k="value2" value="${esc(k.value2 ?? '')}" placeholder="valor">`;
+      val = `<input type="${esc(t)}" ${im} data-in="adv-v" data-p="${esc(p)}" data-k="value" value="${esc(k.value ?? '')}" placeholder="${esc(fd.type === 'rating' ? '1-5' : k.op === 'lastDays' ? 'días' : 'valor')}">`;
+      if (k.op === 'between') val += ` y <input type="${esc(t)}" ${im} data-in="adv-v" data-p="${esc(p)}" data-k="value2" value="${esc(k.value2 ?? '')}" placeholder="valor">`;
     }
   }
   return `<div class="cond ${condComplete(k, c) ? '' : 'incomplete'}">
-    <select data-ch="adv-field" data-p="${p}">${fields.map(f => `<option value="${f.id}" ${f.id === fd.id ? 'selected' : ''}>${f.type === 'any' ? '🔎' : TYPES[f.type]?.icon || ''} ${esc(f.name)}</option>`).join('')}</select>
-    <select data-ch="adv-opsel" data-p="${p}">${ops.map(([o, l]) => `<option value="${o}" ${o === k.op ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+    <select data-ch="adv-field" data-p="${esc(p)}">${fields.map(f => `<option value="${esc(f.id)}" ${f.id === fd.id ? 'selected' : ''}>${f.type === 'any' ? '🔎' : TYPES[f.type]?.icon || ''} ${esc(f.name)}</option>`).join('')}</select>
+    <select data-ch="adv-opsel" data-p="${esc(p)}">${ops.map(([o, l]) => `<option value="${esc(o)}" ${o === k.op ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
     ${(fd.type === 'select' || fd.type === 'multi') ? '' : val}
-    <span class="spacer"></span><button class="x" data-act="adv-del" data-p="${p}" title="Borrar condición">✕</button>
+    <span class="spacer"></span><button class="x" data-act="adv-del" data-p="${esc(p)}" title="Borrar condición">✕</button>
     ${(fd.type === 'select' || fd.type === 'multi') ? val : ''}
   </div>`;
 }
@@ -954,18 +1104,18 @@ function renderSchema() {
   openModal(`<div class="mhead"><h2>🧩 Campos del catálogo</h2>${X}</div>
     <p class="muted small" style="margin-top:0">Los campos de tipo <b>Categoría</b>, <b>Etiquetas</b>, <b>Sí/No</b> y <b>Valoración</b> aparecen como filtros rápidos. Todos se pueden usar en el filtro avanzado.</p>
     ${SC.fields.map((f, i) => `<div class="sc">
-      <div class="sc-h"><span>${TYPES[f.type].icon}</span><input class="inp" data-in="sc-name" data-i="${i}" value="${esc(f.name)}" placeholder="Nombre del campo">
-        <select data-ch="sc-type" data-i="${i}">${Object.entries(TYPES).map(([k, t]) => `<option value="${k}" ${k === f.type ? 'selected' : ''}>${t.label}</option>`).join('')}</select>
-        <button class="icon-btn sm" data-act="sc-move" data-i="${i}" data-v="-1" ${i ? '' : 'disabled'} title="Subir">↑</button><button class="icon-btn sm" data-act="sc-move" data-i="${i}" data-v="1" ${i < SC.fields.length - 1 ? '' : 'disabled'} title="Bajar">↓</button><button class="icon-btn sm" data-act="sc-del" data-i="${i}" title="Borrar campo">🗑</button></div>
-      ${(f.type === 'select' || f.type === 'multi') ? `<div class="sc-opts">${(f.options || []).map((o, j) => `<div class="sc-o"><input type="color" value="${o.color}" data-in="sc-ocolor" data-i="${i}" data-j="${j}" title="Color"><input class="inp sm" value="${esc(o.label)}" data-in="sc-olabel" data-i="${i}" data-j="${j}"><button class="icon-btn sm" data-act="sc-omove" data-i="${i}" data-j="${j}" data-v="-1" ${j ? '' : 'disabled'}>↑</button><button class="icon-btn sm" data-act="sc-omove" data-i="${i}" data-j="${j}" data-v="1" ${j < f.options.length - 1 ? '' : 'disabled'}>↓</button><button class="icon-btn sm" data-act="sc-odel" data-i="${i}" data-j="${j}" title="Borrar opción">✕</button></div>`).join('')}
-        <div class="newopt"><input class="inp sm" placeholder="＋ Nueva opción (Enter)" data-scnew="${i}"><button class="btn sm" data-act="sc-oadd" data-i="${i}">Añadir</button></div>
+      <div class="sc-h"><span>${TYPES[f.type].icon}</span><input class="inp" data-in="sc-name" data-i="${esc(i)}" value="${esc(f.name)}" placeholder="Nombre del campo">
+        <select data-ch="sc-type" data-i="${esc(i)}">${Object.entries(TYPES).map(([k, t]) => `<option value="${esc(k)}" ${k === f.type ? 'selected' : ''}>${t.label}</option>`).join('')}</select>
+        <button class="icon-btn sm" data-act="sc-move" data-i="${esc(i)}" data-v="-1" ${i ? '' : 'disabled'} title="Subir">↑</button><button class="icon-btn sm" data-act="sc-move" data-i="${esc(i)}" data-v="1" ${i < SC.fields.length - 1 ? '' : 'disabled'} title="Bajar">↓</button><button class="icon-btn sm" data-act="sc-del" data-i="${esc(i)}" title="Borrar campo">🗑</button></div>
+      ${(f.type === 'select' || f.type === 'multi') ? `<div class="sc-opts">${(f.options || []).map((o, j) => `<div class="sc-o"><input type="color" value="${esc(safeColor(o.color, j))}" data-in="sc-ocolor" data-i="${esc(i)}" data-j="${esc(j)}" title="Color"><input class="inp sm" value="${esc(o.label)}" data-in="sc-olabel" data-i="${esc(i)}" data-j="${esc(j)}"><button class="icon-btn sm" data-act="sc-omove" data-i="${esc(i)}" data-j="${esc(j)}" data-v="-1" ${j ? '' : 'disabled'}>↑</button><button class="icon-btn sm" data-act="sc-omove" data-i="${esc(i)}" data-j="${esc(j)}" data-v="1" ${j < f.options.length - 1 ? '' : 'disabled'}>↓</button><button class="icon-btn sm" data-act="sc-odel" data-i="${esc(i)}" data-j="${esc(j)}" title="Borrar opción">✕</button></div>`).join('')}
+        <div class="newopt"><input class="inp sm" placeholder="＋ Nueva opción (Enter)" data-scnew="${esc(i)}"><button class="btn sm" data-act="sc-oadd" data-i="${esc(i)}">Añadir</button></div>
         <div class="muted xs" style="margin-top:4px">El orden de las opciones es el que se usa al ordenar (p. ej. Trivial → Fácil → Media → Difícil).</div></div>` : ''}
-      <div class="sc-flags"><label class="switch"><input type="checkbox" data-ch="sc-card" data-i="${i}" ${f.showOnCard ? 'checked' : ''}> Mostrar en la tarjeta</label></div>
+      <div class="sc-flags"><label class="switch"><input type="checkbox" data-ch="sc-card" data-i="${esc(i)}" ${f.showOnCard ? 'checked' : ''}> Mostrar en la tarjeta</label></div>
     </div>`).join('')}
     <button class="btn" data-act="sc-add">＋ Añadir campo</button>
     <h4>Presentación</h4>
-    <div class="row gap"><label class="small">Título de la ficha:</label><select class="sel" data-ch="sc-title">${textFields.map(f => `<option value="${f.id}" ${f.id === (SC.settings.titleField || textFields[0]?.id) ? 'selected' : ''}>${esc(f.name)}</option>`).join('') || '<option>(añade un campo de texto)</option>'}</select>
-    ${imgFields.length ? `<label class="small">Imagen principal:</label><select class="sel" data-ch="sc-img">${imgFields.map(f => `<option value="${f.id}" ${f.id === (SC.settings.imageField || imgFields[0].id) ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select>` : ''}</div>
+    <div class="row gap"><label class="small">Título de la ficha:</label><select class="sel" data-ch="sc-title">${textFields.map(f => `<option value="${esc(f.id)}" ${f.id === (SC.settings.titleField || textFields[0]?.id) ? 'selected' : ''}>${esc(f.name)}</option>`).join('') || '<option>(añade un campo de texto)</option>'}</select>
+    ${imgFields.length ? `<label class="small">Imagen principal:</label><select class="sel" data-ch="sc-img">${imgFields.map(f => `<option value="${esc(f.id)}" ${f.id === (SC.settings.imageField || imgFields[0].id) ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select>` : ''}</div>
     <div class="mfoot"><button class="btn ghost" data-act="close">Cancelar</button><button class="btn primary" data-act="sc-save">Guardar campos</button></div>`, { wide: true, kind: 'schema' });
 }
 async function schemaSave() {
@@ -1001,9 +1151,9 @@ async function schemaSave() {
 /* ---------- Catálogos, menú, ayuda ---------- */
 function openCatalogs() {
   openModal(`<div class="mhead"><h2>📚 Mis catálogos</h2>${X}</div>
-    <div class="cat-list">${S.catalogs.map(c => `<div class="cat-row ${c.id === S.currentId ? 'cur' : ''}"><button class="cat-pick" data-act="cat-pick" data-id="${c.id}"><span class="emo">${esc(c.icon)}</span><span><b>${esc(c.name)}</b><small>${c.items.length} fichas · ${c.fields.length} campos · ${c.views.length} vistas</small></span></button><button class="icon-btn sm" data-act="cat-edit" data-id="${c.id}" title="Renombrar">✏️</button><button class="icon-btn sm" data-act="cat-dup" data-id="${c.id}" title="Duplicar la estructura (sin fichas)">⧉</button><button class="icon-btn sm" data-act="cat-del" data-id="${c.id}" title="Borrar">🗑</button></div>`).join('')}</div>
+    <div class="cat-list">${S.catalogs.map(c => `<div class="cat-row ${c.id === S.currentId ? 'cur' : ''}"><button class="cat-pick" data-act="cat-pick" data-id="${esc(c.id)}"><span class="emo">${esc(c.icon)}</span><span><b>${esc(c.name)}</b><small>${c.items.length} fichas · ${c.fields.length} campos · ${c.views.length} vistas</small></span></button><button class="icon-btn sm" data-act="cat-edit" data-id="${esc(c.id)}" title="Renombrar">✏️</button><button class="icon-btn sm" data-act="cat-dup" data-id="${esc(c.id)}" title="Duplicar la estructura (sin fichas)">⧉</button><button class="icon-btn sm" data-act="cat-del" data-id="${esc(c.id)}" title="Borrar">🗑</button></div>`).join('')}</div>
     <h4>Crear un catálogo nuevo</h4>
-    <div class="tpl-grid">${Object.entries(TEMPLATES).map(([k, t]) => `<button class="tpl" data-act="cat-new" data-v="${k}"><span class="emo">${t.icon}</span><b>${esc(t.name)}</b><small>${esc(t.desc)}</small></button>`).join('')}</div>`, { kind: 'catalogs' });
+    <div class="tpl-grid">${Object.entries(TEMPLATES).map(([k, t]) => `<button class="tpl" data-act="cat-new" data-v="${esc(k)}"><span class="emo">${t.icon}</span><b>${esc(t.name)}</b><small>${esc(t.desc)}</small></button>`).join('')}</div>`, { kind: 'catalogs' });
 }
 let deferredInstall = null;
 function openMenu() {
@@ -1017,7 +1167,7 @@ function openMenu() {
     ${deferredInstall ? '<button data-act="install">📲 Instalar como aplicación</button>' : ''}
     <button data-act="help">❓ Cómo funcionan los filtros</button>
     <div class="menu-sec">Tema</div><div class="seg">${seg('theme', 'auto', 'Automático', S.theme || 'auto')}${seg('theme', 'light', '☀️ Claro', S.theme || 'auto')}${seg('theme', 'dark', '🌙 Oscuro', S.theme || 'auto')}</div>
-  </div><p class="muted xs" style="margin-top:14px">Catálogo v${APP_VERSION} · Los datos se guardan solo en este dispositivo. Haz copias de seguridad de vez en cuando.${S.lastBackup ? ' Última copia: ' + fmtDT(S.lastBackup) + '.' : ''}</p>`, { kind: 'menu' });
+  </div><p class="muted xs" style="margin-top:14px">Catálogo v${APP_VERSION} · Los datos se guardan solo en este dispositivo. Haz copias de seguridad de vez en cuando.${S.lastBackup ? ' Última copia: ' + esc(fmtDT(S.lastBackup)) + '.' : ''}</p>`, { kind: 'menu' });
 }
 function openHelp() {
   openModal(`<div class="mhead"><h2>❓ Cómo filtrar</h2>${X}</div><div class="helpc">
@@ -1043,7 +1193,7 @@ function openStats() {
       const opts = [...facetOpts(f), ...(f.type === 'bool' ? [] : [{ id: '__none', label: '(sin valor)', color: '#8a8f8c' }])];
       const rows = opts.map(o => [o, items.filter(it => hasOpt(it, f, o.id)).length]).filter(r => r[1] > 0).sort((a, b) => b[1] - a[1]);
       if (!rows.length) continue; const max = rows[0][1];
-      h += `<h4>${TYPES[f.type].icon} ${esc(f.name)}</h4>` + rows.map(([o, n]) => `<div class="bar-row" style="cursor:pointer" data-act="quick" data-f="${f.id}" data-v="${o.id}"><span>${esc(o.label)}</span><span class="bt"><i style="width:${n / max * 100}%;background:${o.color}"></i></span><span class="bn">${n} <small class="muted">${Math.round(n / items.length * 100)}%</small></span></div>`).join('');
+      h += `<h4>${TYPES[f.type].icon} ${esc(f.name)}</h4>` + rows.map(([o, n]) => `<div class="bar-row" style="cursor:pointer" data-act="quick" data-f="${esc(f.id)}" data-v="${esc(o.id)}"><span>${esc(o.label)}</span><span class="bt"><i style="width:${n / max * 100}%;background:${o.color === 'var(--accent)' ? o.color : safeColor(o.color)}"></i></span><span class="bn">${n} <small class="muted">${Math.round(n / items.length * 100)}%</small></span></div>`).join('');
     } else if ((f.type === 'number' || f.type === 'rating') && items.length) {
       const vals = items.map(it => getVal(it, f)).filter(v => !isEmpty(v) && !(f.type === 'rating' && !+v)).map(Number);
       if (!vals.length) continue; const sum = vals.reduce((a, b) => a + b, 0);
@@ -1065,14 +1215,14 @@ function openIO() {
 function download(name, text, type) { const b = new Blob([text], { type }); const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500); }
 function pickFile(accept) { return new Promise(res => { const i = document.createElement('input'); i.type = 'file'; i.accept = accept; i.onchange = () => res(i.files[0] || null); i.click(); }); }
 function toCSV(items, c) {
-  const e = s => { s = String(s ?? ''); return /[;"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const e = csvCell;
   const lines = [c.fields.map(f => e(f.name)).join(';')];
   for (const it of items) lines.push(c.fields.map(f => {
     const v = getVal(it, f); if (isEmpty(v)) return '';
     switch (f.type) {
       case 'select': return e(optLabel(f, v)); case 'multi': return e(v.map(x => optLabel(f, x)).join('; '));
       case 'bool': return v ? 'Sí' : 'No'; case 'image': return String(v).startsWith('data:') ? '' : e(v);
-      case 'number': case 'rating': return String(v).replace('.', ','); case 'date': return fmtDate(v);
+      case 'number': case 'rating': return typeof v === 'number' && isFinite(v) ? String(v).replace('.', ',') : e(v); case 'date': return e(fmtDate(v));
       default: return e(v);
     }
   }).join(';'));
@@ -1127,7 +1277,7 @@ function renderBulk() {
     <div class="row gap" style="margin-top:6px">
       <button class="btn sm" data-act="bulk-file">📂 Cargar archivo .csv / .txt</button>
       <span class="spacer"></span>
-      <label class="small muted">Formato <select class="sel" data-ch="bulk-sep">${Object.entries(SEP_LABEL).map(([v, l]) => `<option value="${v}" ${BULK.sep === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label class="small muted">Formato <select class="sel" data-ch="bulk-sep">${Object.entries(SEP_LABEL).map(([v, l]) => `<option value="${esc(v)}" ${BULK.sep === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
     </div>
     <div id="bulk-map"></div>
     <details class="common"><summary>🧩 Valores comunes para todas <span class="muted xs">(opcional: rellenan lo que no venga en el texto; en etiquetas se suman)</span></summary>${commonFields.map(edFieldHTML).join('') || '<p class="muted small">No hay más campos.</p>'}</details>
@@ -1143,8 +1293,8 @@ function bulkSep() {
 function bulkData() {
   const c = cat(), sep = bulkSep();
   let rows, header = false, heads = [];
-  if (sep === 'lines') rows = BULK.text.split(/\r?\n/).map(l => l.replace(BULLET, '').trim()).filter(Boolean).map(l => [l]);
-  else rows = parseDelimited(BULK.text, sep === 'tab' ? '\t' : sep).map(r => r.map(x => x.trim()));
+  if (sep === 'lines') rows = BULK.text.split(/\r?\n/).map(l => unprotectCell(l.replace(BULLET, '').trim())).filter(Boolean).map(l => [l]);
+  else rows = parseDelimited(BULK.text, sep === 'tab' ? '\t' : sep).map(r => r.map(x => unprotectCell(x.trim())));
   if (sep !== 'lines' && rows.length) {
     const matches = rows[0].filter(h => h && c.fields.some(f => norm(f.name) === norm(h))).length;
     header = BULK.header === 'auto' ? matches > 0 : BULK.header === 'yes';
@@ -1186,13 +1336,13 @@ function bulkUpdate() {
     if (labs.size) nuevas.push(`<b>${esc(fd.name)}</b>: ${[...labs.values()].slice(0, 12).map(esc).join(', ')}${labs.size > 12 ? '…' : ''}`);
   });
   const newCols = BULK.map.map((id, j) => id === '__new' ? colName(d, j) : null).filter(Boolean);
-  const mapSel = j => `<select class="sel" data-ch="bulk-map" data-j="${j}"><option value="__skip" ${BULK.map[j] === '__skip' ? 'selected' : ''}>— No usar —</option><option value="__new" ${BULK.map[j] === '__new' ? 'selected' : ''}>＋ Campo nuevo «${esc(colName(d, j))}»</option>${c.fields.map(f => `<option value="${f.id}" ${BULK.map[j] === f.id ? 'selected' : ''}>${TYPES[f.type].icon} ${esc(f.name)}${f === tf ? ' (título)' : ''}</option>`).join('')}</select>`;
+  const mapSel = j => `<select class="sel" data-ch="bulk-map" data-j="${esc(j)}"><option value="__skip" ${BULK.map[j] === '__skip' ? 'selected' : ''}>— No usar —</option><option value="__new" ${BULK.map[j] === '__new' ? 'selected' : ''}>＋ Campo nuevo «${esc(colName(d, j))}»</option>${c.fields.map(f => `<option value="${esc(f.id)}" ${BULK.map[j] === f.id ? 'selected' : ''}>${TYPES[f.type].icon} ${esc(f.name)}${f === tf ? ' (título)' : ''}</option>`).join('')}</select>`;
   const show = d.rows.slice(0, 8);
   let h = '';
   if (d.sep !== 'lines') h += `<label class="switch" style="margin-top:10px"><input type="checkbox" data-ch="bulk-head" ${d.header ? 'checked' : ''}> La primera fila son los nombres de las columnas</label>`;
   h += `<div class="small" style="margin:10px 0 6px">Elige en qué campo va cada columna:</div>
     <div class="tbl-wrap bulkt"><table class="tbl"><thead><tr><th style="cursor:default">#</th>${Array.from({ length: d.ncol }, (_, j) => `<th style="cursor:default">${mapSel(j)}${d.header ? `<div class="muted xs">columna «${esc(d.heads[j] || '')}»</div>` : ''}</th>`).join('')}</tr></thead>
-    <tbody>${show.map((r, i) => `<tr class="${flags[i] ? 'dup' : ''}"><td class="muted xs">${i + 1}${flags[i] ? '<br><span class="tag" style="--c:var(--danger)">ya existe</span>' : ''}</td>${Array.from({ length: d.ncol }, (_, j) => `<td class="${BULK.map[j] === '__skip' ? 'skip' : ''}">${esc(r[j] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+    <tbody>${show.map((r, i) => `<tr class="${esc(flags[i] ? 'dup' : '')}"><td class="muted xs">${i + 1}${flags[i] ? '<br><span class="tag" style="--c:var(--danger)">ya existe</span>' : ''}</td>${Array.from({ length: d.ncol }, (_, j) => `<td class="${esc(BULK.map[j] === '__skip' ? 'skip' : '')}">${esc(r[j] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
     ${d.rows.length > show.length ? `<div class="muted xs" style="margin-top:4px">Se muestran ${show.length} de ${d.rows.length} filas.</div>` : ''}
     <div class="bulksum">Se añadirá${n === 1 ? '' : 'n'} <b>${n}</b> ficha${n === 1 ? '' : 's'}${dups ? ` · ${dups} ya existe${dups === 1 ? '' : 'n'}${BULK.skipDup ? (dups === 1 ? ' y se saltará' : ' y se saltarán') : (dups === 1 ? ' (se añadirá igualmente)' : ' (se añadirán igualmente)')}` : ''}.
     ${ti < 0 ? `<br>⚠️ Ninguna columna va al campo título (<b>${esc(tf?.name || '')}</b>): las fichas saldrán sin nombre.` : ''}
@@ -1220,6 +1370,7 @@ function bulkGo() {
     if (fd.type === 'number' && !isEmpty(v)) { v = typeof v === 'number' ? v : num(v); if (isNaN(v)) v = undefined; }
     if (typeof v === 'string') v = v.trim();
     if (fd.type === 'rating' && !+v) v = undefined;
+    v = sanValue(fd, v);
     if (!isEmpty(v)) common[fd.id] = v;
   }
   const now = nowISO(), added = []; let skipped = 0;
@@ -1230,7 +1381,7 @@ function bulkGo() {
     const it = { id: uid(), created: now, updated: now, values: clone(common) };
     fds.forEach((fd, j) => {
       if (!fd) return; const raw = (r[j] ?? '').trim(); if (!raw) return;
-      const v = convertValue(raw, { type: 'text' }, fd); if (isEmpty(v)) return;
+      const v = sanValue(fd, convertValue(raw, { type: 'text' }, fd)); if (isEmpty(v)) return;
       it.values[fd.id] = fd.type === 'multi' && Array.isArray(it.values[fd.id]) ? [...new Set([...it.values[fd.id], ...v])] : v;
     });
     c.items.push(it); added.push(it.id);
@@ -1243,13 +1394,16 @@ function bulkGo() {
 async function importJSON() {
   const f = await pickFile('.json,application/json'); if (!f) return;
   let d; try { d = JSON.parse(await readTextFile(f)); } catch (e) { toast('⚠️ El archivo no es un JSON válido'); return; }
-  const fresh = c => { c = clone(c); c.id = uid(); c.ui ||= defUI(); c.views ||= []; c.settings ||= {}; c.items ||= []; return c; };
-  if (Array.isArray(d.catalogs)) {
-    const r = await dialog({ title: 'Copia de seguridad', msg: `Contiene <b>${d.catalogs.length}</b> catálogos. ¿Qué quieres hacer?`, buttons: [{ label: 'Cancelar', value: null, cls: 'ghost' }, { label: 'Añadir a los míos', value: 'add', cls: '' }, { label: 'Reemplazar todo', value: 'replace', cls: 'danger' }] });
+  // Lo importado nunca se usa tal cual: se valida campo a campo (ids, tipos, colores, enlaces, imágenes…)
+  const fresh = c => { const n = sanCatalog(c); if (n) n.id = uid(); return n; };
+  if (d && Array.isArray(d.catalogs)) {
+    const clean = sanState({ catalogs: d.catalogs, currentId: d.currentId, theme: S.theme, lastBackup: S.lastBackup });
+    if (!clean) { toast('⚠️ La copia no contiene catálogos válidos'); return; }
+    const r = await dialog({ title: 'Copia de seguridad', msg: `Contiene <b>${clean.catalogs.length}</b> catálogos. ¿Qué quieres hacer?`, buttons: [{ label: 'Cancelar', value: null, cls: 'ghost' }, { label: 'Añadir a los míos', value: 'add', cls: '' }, { label: 'Reemplazar todo', value: 'replace', cls: 'danger' }] });
     if (!r) return;
-    if (r === 'replace') { S.catalogs = d.catalogs.map(c => ({ ...c, ui: c.ui || defUI(), views: c.views || [], settings: c.settings || {} })); S.currentId = d.currentId && S.catalogs.find(c => c.id === d.currentId) ? d.currentId : S.catalogs[0].id; }
-    else { const add = d.catalogs.map(fresh); S.catalogs.push(...add); S.currentId = add[0].id; }
-  } else if (d.catalog) { const c = fresh(d.catalog); S.catalogs.push(c); S.currentId = c.id; }
+    if (r === 'replace') { S.catalogs = clean.catalogs; S.currentId = clean.currentId; }
+    else { const add = clean.catalogs.map(c => ({ ...c, id: uid() })); S.catalogs.push(...add); S.currentId = add[0].id; }
+  } else if (d && d.catalog) { const c = fresh(d.catalog); if (!c) { toast('⚠️ El catálogo no es válido'); return; } S.catalogs.push(c); S.currentId = c.id; }
   else { toast('⚠️ No reconozco este archivo'); return; }
   saveNow(); closeModal(); renderShell(); toast('✔️ Importado');
 }
@@ -1281,7 +1435,7 @@ const A = {
   'clear-facet': (el, e) => { e.stopPropagation(); delete ui().facets[el.dataset.f]; refresh(); },
   collapse: (el, e) => { if (e.target.closest('.x')) return; const u = ui(); u.collapsed[el.dataset.f] = !u.collapsed[el.dataset.f]; renderSide(); persist(); },
   expand: el => { EXPANDED.add(el.dataset.f); renderSide(); },
-  quick: el => { const u = ui(); u.facets[el.dataset.f] = { inc: [el.dataset.v], exc: [], mode: 'OR' }; closeModal(); refresh(); toast('Filtrando por «' + esc(el.textContent.trim().split('\n')[0]) + '»'); },
+  quick: el => { const u = ui(); u.facets[el.dataset.f] = { inc: [el.dataset.v], exc: [], mode: 'OR' }; closeModal(); refresh(); toast('Filtrando por «' + el.textContent.trim().split('\n')[0] + '»'); },
   random: () => { if (!R.items.length) return; const pool = R.items.length > 1 && DETAIL?.random ? R.items.filter(x => x.id !== DETAIL.id) : R.items; openDetail(pool[Math.floor(Math.random() * pool.length)].id, { random: true }); },
   'det-nav': el => { const i = R.items.findIndex(x => x.id === DETAIL.id) + (+el.dataset.v); if (R.items[i]) openDetail(R.items[i].id); },
   'det-edit': () => openEditor(DETAIL.id),
@@ -1344,7 +1498,7 @@ const A = {
   'bulk-file': async () => { const f = await pickFile('.csv,.tsv,.txt,text/csv,text/plain'); if (!f) return; BULK.text = await readTextFile(f); $('#bulk-text').value = BULK.text; bulkUpdate(); },
   'bulk-go': () => bulkGo(),
 };
-function scAddOpt(i) { const inp = $(`[data-scnew="${i}"]`); const l = inp?.value.trim(); if (!l) return; const f = SC.fields[i]; f.options ||= []; if (!f.options.some(o => norm(o.label) === norm(l))) f.options.push({ id: uid(), label: l, color: PALETTE[f.options.length % PALETTE.length] }); renderSchema(); $(`[data-scnew="${i}"]`)?.focus(); }
+function scAddOpt(i) { const inp = $(`[data-scnew="${CSS.escape(String(i))}"]`); const l = inp?.value.trim(); if (!l) return; const f = SC.fields[i]; f.options ||= []; if (!f.options.some(o => norm(o.label) === norm(l))) f.options.push({ id: uid(), label: l, color: PALETTE[f.options.length % PALETTE.length] }); renderSchema(); $(`[data-scnew="${CSS.escape(String(i))}"]`)?.focus(); }
 
 /* Entradas de texto y desplegables */
 const IN = {
@@ -1377,9 +1531,14 @@ function readImage(file, max = 720) {
   });
 }
 
-document.addEventListener('click', e => { const el = e.target.closest('[data-act]'); if (!el || el.disabled) return; const fn = A[el.dataset.act]; if (fn) fn(el, e); });
-document.addEventListener('input', e => { const el = e.target.closest('[data-in]'); if (el && IN[el.dataset.in]) IN[el.dataset.in](el, e); });
-document.addEventListener('change', e => { const el = e.target.closest('[data-ch]'); if (el && CH[el.dataset.ch]) CH[el.dataset.ch](el, e); });
+document.addEventListener('click', e => {
+  if (e.target.closest('a[href]')) return; // un enlace abre su página y no abre la ficha
+  const el = e.target.closest('[data-act]'); if (!el || el.disabled) return;
+  if (['f', 'id', 'v'].some(k => RESERVED_KEYS.has(el.dataset[k]))) return;
+  const fn = own(A, el.dataset.act) ? A[el.dataset.act] : null; if (fn) fn(el, e);
+});
+document.addEventListener('input', e => { const el = e.target.closest('[data-in]'); if (el && own(IN, el.dataset.in) && !RESERVED_KEYS.has(el.dataset.f)) IN[el.dataset.in](el, e); });
+document.addEventListener('change', e => { const el = e.target.closest('[data-ch]'); if (el && own(CH, el.dataset.ch) && !RESERVED_KEYS.has(el.dataset.f)) CH[el.dataset.ch](el, e); });
 document.addEventListener('keydown', e => {
   if ($('#dlg-root').firstChild) return;
   const t = e.target, typing = t.matches?.('input,textarea,select');
@@ -1387,7 +1546,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && t.dataset?.scnew) { e.preventDefault(); scAddOpt(+t.dataset.scnew); return; }
   if (e.key === 'Escape') { if (MODAL) closeModal(); else document.body.classList.remove('drawer'); return; }
   if (typing) return;
-  if (MODAL === 'detail' && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) { const b = $(`[data-act="det-nav"][data-v="${e.key === 'ArrowRight' ? 1 : -1}"]`); if (b && !b.disabled) b.click(); return; }
+  if (MODAL === 'detail' && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) { const b = $(`[data-act="det-nav"][data-v="${esc(e.key === 'ArrowRight' ? 1 : -1)}"]`); if (b && !b.disabled) b.click(); return; }
   if (MODAL) return;
   if (e.key === '/') { e.preventDefault(); $('#q')?.focus(); }
   else if (e.key === 'n' || e.key === 'N') { e.preventDefault(); openEditor(null); }
@@ -1400,8 +1559,8 @@ function applyTheme() { document.documentElement.dataset.theme = S.theme || 'aut
 /* ========== Arranque ========== */
 (async function init() {
   await Store.open();
-  S = await Store.get('state');
-  if (!S || !Array.isArray(S.catalogs) || !S.catalogs.length) {
+  S = sanState(await Store.get('state'));
+  if (!S) {
     const c = makeCatalog('juegos');
     S = { version: 1, theme: 'auto', currentId: c.id, catalogs: [c] };
     await saveNow();

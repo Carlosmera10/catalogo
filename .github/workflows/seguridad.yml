@@ -1,0 +1,19 @@
+# Pasa las pruebas de seguridad cada vez que se sube algo a GitHub.
+name: Seguridad
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node tools/actualizar-csp.mjs --comprobar
+      - run: node tests/seguridad.mjs
+      - run: npm install --no-save playwright@1 && npx playwright install --with-deps chromium
+      - run: node tests/navegador.mjs

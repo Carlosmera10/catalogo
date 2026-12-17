@@ -35,3 +35,20 @@ Los datos se guardan **solo en el dispositivo** (IndexedDB del navegador). Para 
 | `app.webmanifest` | Datos para instalarla como aplicación |
 | `sw.js` | Service worker: funciona sin conexión. Si lo cambias, sube el número de `CACHE` |
 | `icon-192.png`, `icon-512.png`, `icon-maskable-512.png` | Iconos |
+| `tools/actualizar-csp.mjs` | Recalcula la huella SHA-256 del script en la política de seguridad |
+| `tests/seguridad.mjs` | Prueba de seguridad sin dependencias (código, CSP, secretos, limpieza de datos) |
+| `tests/navegador.mjs` | Prueba con ataques reales en Chrome (necesita Playwright) |
+
+## Seguridad
+
+Todas las apps de `carlosmera10.github.io` comparten el almacenamiento del navegador, así que esta app se protege también por las demás:
+
+- **Datos de fuera, siempre limpios.** Las copias `.json`, los CSV, lo guardado en el navegador y lo que se escribe pasan por el bloque `SEGURIDAD` de `index.html`: identificadores, tipos, colores, fechas, números, enlaces e imágenes se validan; lo que no cumple se descarta. Todo texto se pinta escapado.
+- **Enlaces** solo `http`, `https` o `mailto`; **imágenes** solo `http(s)` o fotos propias (`data:image/…`).
+- **Política de seguridad (CSP)** en `<meta>`: solo se ejecuta el script de la propia página (por su huella SHA-256); ninguna conexión a otros sitios (`connect-src 'none'`); sin marcos, formularios ni plugins. Las imágenes por dirección `https:` son la única carga externa, y solo si tú pones esa dirección.
+- **Almacenamiento:** solo su base IndexedDB `catalogo-app` y, de reserva, claves `catalogo-*` en localStorage. No lee claves de otras apps.
+- **CSV para Excel:** los textos que empiezan por `=` `+` `-` `@` llevan un apóstrofo delante para que Excel no los ejecute como fórmula.
+- No se deja abrir dentro de un marco de otra web, y no envía la dirección de la app a otros sitios (`no-referrer`).
+- Sin librerías externas, sin secretos en el código ni en el historial.
+
+**Si cambias el código de `index.html`:** ejecuta `node tools/actualizar-csp.mjs` (si no, el navegador bloqueará el script y la app no arrancará) y después `npm test`.

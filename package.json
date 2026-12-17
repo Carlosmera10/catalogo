@@ -1,0 +1,9 @@
+{
+  "name": "catalogo",
+  "private": true,
+  "description": "Catálogo personal con filtros Y / O / NO (PWA estática para GitHub Pages)",
+  "scripts": {
+    "test": "node tools/actualizar-csp.mjs --comprobar && node tests/seguridad.mjs && node tests/navegador.mjs",
+    "csp": "node tools/actualizar-csp.mjs"
+  }
+}
