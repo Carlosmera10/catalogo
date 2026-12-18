@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <!-- Política de seguridad: solo se ejecuta el script propio de esta página (por su huella SHA-256),
      sin conexiones a otros sitios. Si cambias el código de la página, ejecuta:  node tools/actualizar-csp.mjs -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-CCD+tGZl6g9ZDgfuBlYWmh8k0X2EZlwaSr/pWc/L0Rk='; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; manifest-src 'self'; worker-src 'self'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; upgrade-insecure-requests">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-uAfaEhrar0NijQLoWa8n9w1J2YfdXentpFwDV9k5vWo='; style-src 'unsafe-inline'; img-src 'self' data: https:; manifest-src 'self'; worker-src 'self'; connect-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; upgrade-insecure-requests">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Catálogo</title>
@@ -289,7 +289,7 @@ details.common summary{cursor:pointer;font-weight:600;font-size:14px}
 'use strict';
 // No se deja abrir dentro de un marco de otra página (protege de clics engañosos).
 if (window.top !== window.self) { document.getElementById('app').textContent = 'Esta app no se puede abrir dentro de otra página. Ábrela directamente.'; throw new Error('Catálogo: carga en marco bloqueada'); }
-const APP_VERSION = '1.2';
+const APP_VERSION = '1.3';
 
 /* ========== Utilidades ========== */
 const $ = (s, r = document) => r.querySelector(s);
@@ -360,21 +360,51 @@ function safeUrl(s) {
   if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) { if (!/^[^\s/]+\.[^\s/]+/.test(s)) return ''; s = 'https://' + s; }
   try { const u = new URL(s); return ['http:', 'https:', 'mailto:'].includes(u.protocol) ? u.href : ''; } catch (e) { return ''; }
 }
-// Imágenes: http/https o una foto propia en data:image (png, jpeg, gif, webp, avif). Nada más.
+// Límites de tamaño: un archivo importado enorme podría colgar la app en cada arranque
+// (y para arreglarlo habría que borrar los datos de todo el dominio, también los de las otras apps).
+const MAX = { catalogs: 200, fields: 300, options: 2000, views: 500, items: 200000, imgData: 3000000, fileJSON: 250 * 1048576, fileCSV: 50 * 1048576 };
+// Direcciones de la red de casa o del propio equipo (router, impresora, localhost…): una imagen
+// con esa dirección haría que el navegador mandara peticiones a esos aparatos al abrir la ficha.
+function privateHost(h) {
+  h = String(h || '').toLowerCase().replace(/\.$/, '');
+  if (!h || (!h.includes('.') && !h.startsWith('['))) return true;
+  if (/(^|\.)(localhost|local|lan|internal|intranet|home|corp|home\.arpa)$/.test(h)) return true;
+  if (/^(0|10|127)\.|^169\.254\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true;
+  return /^\[(::1?|f[cd][0-9a-f]{0,2}:|fe[89ab][0-9a-f]:|::ffff:)/.test(h);
+}
+// Imágenes: http/https (de internet, no de tu red local) o una foto propia en data:image
+// (png, jpeg, gif, webp, avif). Nada más.
 function safeImg(s) {
   s = String(s ?? '').trim(); if (!s) return '';
-  if (/^data:image\/(png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i.test(s)) return s;
-  try { const u = new URL(s); return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : ''; } catch (e) { return ''; }
+  if (s.length <= MAX.imgData && /^data:image\/(png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i.test(s)) return s;
+  if (s.length > 2000) return '';
+  try { const u = new URL(s); return (u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password && !privateHost(u.hostname) ? u.href : ''; } catch (e) { return ''; }
 }
-// CSV para Excel: lo que empieza por = + - @ (o tabulador / retorno) lleva un apóstrofo delante
-// para que Excel lo trate como texto y no como fórmula.
+const isExternalImg = v => typeof v === 'string' && /^https?:/i.test(v);
+// Imágenes de otras webs dentro de un archivo importado: cada vez que se ven, esa web se entera
+// de tu dirección IP y de cuándo abres la app. Al importar se avisa y se pueden quitar.
+function externalImages(cats) {
+  const hosts = new Set(); let n = 0;
+  for (const c of cats) for (const f of c.fields) if (f.type === 'image') for (const it of c.items) {
+    const v = it.values[f.id]; if (!isExternalImg(v)) continue; n++;
+    try { hosts.add(new URL(v).hostname); } catch (e) { }
+  }
+  return { n, hosts: [...hosts] };
+}
+function stripExternalImages(cats) {
+  for (const c of cats) for (const f of c.fields) if (f.type === 'image') for (const it of c.items) if (isExternalImg(it.values[f.id])) delete it.values[f.id];
+}
+// CSV para Excel: lo que empieza por = + - @ (también tras espacios, o en su versión de ancho
+// completo ＝＋－＠) o por tabulador / salto de línea lleva un apóstrofo delante para que Excel
+// (o LibreOffice) lo trate como texto y no como fórmula.
+const FORMULA = /^\s*[=+\-@\uff1d\uff0b\uff0d\uff20]|^[\t\r\n]/;
 function csvCell(s) {
   s = String(s ?? '');
-  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
-  return /[;"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  if (FORMULA.test(s)) s = "'" + s;
+  return /[;,"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 // Al reimportar un CSV exportado por la app, quita ese apóstrofo protector.
-const unprotectCell = s => String(s ?? '').replace(/^'(?=[=+\-@\t\r])/, '');
+const unprotectCell = s => { s = String(s ?? ''); return s[0] === "'" && FORMULA.test(s.slice(1)) ? s.slice(1) : s; };
 function sanValue(fd, v) {
   if (v == null || v === '') return undefined;
   switch (fd.type) {
@@ -426,14 +456,14 @@ function sanNode(n, fields, depth = 0) {
 function sanCatalog(c) {
   if (!c || typeof c !== 'object') return null;
   const fidMap = new Map(), seenF = new Set(), fields = [];
-  for (const f of Array.isArray(c.fields) ? c.fields : []) {
+  for (const f of Array.isArray(c.fields) ? c.fields.slice(0, MAX.fields) : []) {
     if (!f || typeof f !== 'object') continue;
     const id = isId(f.id) && !seenF.has(f.id) && !own(PSEUDO, f.id) ? f.id : uid(); seenF.add(id); if (!fidMap.has(f.id)) fidMap.set(f.id, id);
     const type = own(TYPES, f.type) ? f.type : 'text';
     const nf = { id, name: str(f.name, 200).trim() || 'Campo sin nombre', type, showOnCard: f.showOnCard === true };
     if (type === 'select' || type === 'multi') {
       const seenO = new Set(); nf.optMap = new Map();
-      nf.options = (Array.isArray(f.options) ? f.options : []).filter(o => o && typeof o === 'object').map((o, i) => {
+      nf.options = (Array.isArray(f.options) ? f.options.slice(0, MAX.options) : []).filter(o => o && typeof o === 'object').map((o, i) => {
         const oid = isId(o.id) && !seenO.has(o.id) && o.id !== '__none' ? o.id : uid(); seenO.add(oid); if (!nf.optMap.has(o.id)) nf.optMap.set(o.id, oid);
         return { id: oid, label: str(o.label, 200).trim() || 'Opción', color: safeColor(o.color, i) };
       });
@@ -442,7 +472,7 @@ function sanCatalog(c) {
   }
   if (!fields.length) fields.push({ id: uid(), name: 'Nombre', type: 'text', showOnCard: true });
   const seenI = new Set(), items = [];
-  for (const it of Array.isArray(c.items) ? c.items : []) {
+  for (const it of Array.isArray(c.items) ? c.items.slice(0, MAX.items) : []) {
     if (!it || typeof it !== 'object') continue;
     const id = isId(it.id) && !seenI.has(it.id) ? it.id : uid(); seenI.add(id);
     const values = {}, src = it.values && typeof it.values === 'object' ? it.values : {};
@@ -462,7 +492,7 @@ function sanCatalog(c) {
   if (fids.has(st.imageField)) settings.imageField = st.imageField;
   const sanFilters = v => ({ search: str(v.search, 500), facets: sanFacets(v.facets, fields), adv: sanNode(v.adv, fields), advOn: v.advOn !== false, facetJoin: v.facetJoin === 'OR' ? 'OR' : 'AND' });
   const seenV = new Set(), views = [];
-  for (const v of Array.isArray(c.views) ? c.views : []) {
+  for (const v of Array.isArray(c.views) ? c.views.slice(0, MAX.views) : []) {
     if (!v || typeof v !== 'object') continue;
     const id = isId(v.id) && !seenV.has(v.id) ? v.id : uid(); seenV.add(id);
     const nv = { id, name: str(v.name, 200).trim() || 'Vista', ...sanFilters(v) };
@@ -478,7 +508,7 @@ function sanCatalog(c) {
 function sanState(s) {
   if (!s || typeof s !== 'object' || !Array.isArray(s.catalogs)) return null;
   const catalogs = [], seen = new Set();
-  for (const c of s.catalogs) { const nc = sanCatalog(c); if (!nc) continue; if (seen.has(nc.id)) nc.id = uid(); seen.add(nc.id); catalogs.push(nc); }
+  for (const c of s.catalogs.slice(0, MAX.catalogs)) { const nc = sanCatalog(c); if (!nc) continue; if (seen.has(nc.id)) nc.id = uid(); seen.add(nc.id); catalogs.push(nc); }
   if (!catalogs.length) return null;
   const out = { version: 1, theme: ['auto', 'light', 'dark'].includes(s.theme) ? s.theme : 'auto', currentId: catalogs.some(c => c.id === s.currentId) ? s.currentId : catalogs[0].id, catalogs };
   if (typeof s.lastBackup === 'string' && !isNaN(Date.parse(s.lastBackup))) out.lastBackup = new Date(s.lastBackup).toISOString();
@@ -1036,7 +1066,7 @@ function edSave(again) {
   if (ED.id) { it = c.items.find(x => x.id === ED.id); it.values = vals; it.updated = now; }
   else { it = { id: uid(), created: now, updated: now, values: vals }; c.items.push(it); }
   saveNow(); refresh();
-  const warn = badImg ? ' · ⚠️ La dirección de la imagen no era válida (usa https://…) y no se ha guardado' : '';
+  const warn = badImg ? ' · ⚠️ La dirección de la imagen no era válida (usa https://… de internet; no se admiten direcciones de tu red local) y no se ha guardado' : '';
   if (again) { toast('✔️ Guardada. Añade la siguiente.' + warn); openEditor(null); }
   else { toast('✔️ Ficha guardada' + warn); openDetail(it.id); }
 }
@@ -1260,6 +1290,7 @@ function guessType(vals) {
 let BULK = null;
 const BULLET = /^\s*(?:[-*•·–—]|\d+[.)º])\s+/;
 const SEP_LABEL = { auto: 'Detectar solo', lines: 'Una ficha por línea', ';': 'Columnas separadas por ;', ',': 'Columnas separadas por ,', tab: 'Columnas de Excel (tabulador)' };
+async function readCSVFile(f) { if (f.size > MAX.fileCSV) { toast('⚠️ El archivo es demasiado grande (más de 50 MB)'); return null; } return readTextFile(f); }
 async function readTextFile(f) { const buf = await f.arrayBuffer(); try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (e) { return new TextDecoder('windows-1252').decode(buf); } }
 function openBulk(text = '') {
   BULK = { text, sep: 'auto', header: 'auto', map: null, mapSig: '', skipDup: true, common: facetPreset() };
@@ -1393,17 +1424,28 @@ function bulkGo() {
 }
 async function importJSON() {
   const f = await pickFile('.json,application/json'); if (!f) return;
+  if (f.size > MAX.fileJSON) { toast('⚠️ El archivo es demasiado grande (más de 250 MB)'); return; }
   let d; try { d = JSON.parse(await readTextFile(f)); } catch (e) { toast('⚠️ El archivo no es un JSON válido'); return; }
   // Lo importado nunca se usa tal cual: se valida campo a campo (ids, tipos, colores, enlaces, imágenes…)
   const fresh = c => { const n = sanCatalog(c); if (n) n.id = uid(); return n; };
+  // Imágenes alojadas en otras webs: se avisa antes de mostrarlas y se pueden quitar
+  const askImages = async cats => {
+    const ext = externalImages(cats); if (!ext.n) return true;
+    const list = ext.hosts.slice(0, 6).map(h => `<b>${esc(h)}</b>`).join(', ') + (ext.hosts.length > 6 ? ` y ${ext.hosts.length - 6} más` : '');
+    const r = await dialog({ title: '🖼️ Imágenes de otras webs', msg: `El archivo trae <b>${ext.n}</b> imagen${ext.n === 1 ? '' : 'es'} guardada${ext.n === 1 ? '' : 's'} en otras webs (${list}). Cada vez que se muestran, esas webs pueden saber tu dirección IP y cuándo abres la app.<br><br>Si el archivo no es tuyo o no te fías de quien te lo pasó, quítalas.`, buttons: [{ label: 'Cancelar', value: null, cls: 'ghost' }, { label: 'Conservarlas', value: 'keep', cls: '' }, { label: 'Quitarlas', value: 'strip', cls: 'primary' }] });
+    if (!r) return false;
+    if (r === 'strip') stripExternalImages(cats);
+    return true;
+  };
   if (d && Array.isArray(d.catalogs)) {
     const clean = sanState({ catalogs: d.catalogs, currentId: d.currentId, theme: S.theme, lastBackup: S.lastBackup });
     if (!clean) { toast('⚠️ La copia no contiene catálogos válidos'); return; }
+    if (!await askImages(clean.catalogs)) return;
     const r = await dialog({ title: 'Copia de seguridad', msg: `Contiene <b>${clean.catalogs.length}</b> catálogos. ¿Qué quieres hacer?`, buttons: [{ label: 'Cancelar', value: null, cls: 'ghost' }, { label: 'Añadir a los míos', value: 'add', cls: '' }, { label: 'Reemplazar todo', value: 'replace', cls: 'danger' }] });
     if (!r) return;
     if (r === 'replace') { S.catalogs = clean.catalogs; S.currentId = clean.currentId; }
     else { const add = clean.catalogs.map(c => ({ ...c, id: uid() })); S.catalogs.push(...add); S.currentId = add[0].id; }
-  } else if (d && d.catalog) { const c = fresh(d.catalog); if (!c) { toast('⚠️ El catálogo no es válido'); return; } S.catalogs.push(c); S.currentId = c.id; }
+  } else if (d && d.catalog) { const c = fresh(d.catalog); if (!c) { toast('⚠️ El catálogo no es válido'); return; } if (!await askImages([c])) return; S.catalogs.push(c); S.currentId = c.id; }
   else { toast('⚠️ No reconozco este archivo'); return; }
   saveNow(); closeModal(); renderShell(); toast('✔️ Importado');
 }
@@ -1494,8 +1536,8 @@ const A = {
   'exp-csv': el => { const c = cat(); download(`${slug(c.name)}-${today()}.csv`, toCSV(el.dataset.v === 'all' ? c.items : R.items, c), 'text/csv;charset=utf-8'); },
   'imp-json': importJSON,
   bulk: () => openBulk(),
-  'bulk-open-file': async () => { const f = await pickFile('.csv,.tsv,.txt,text/csv,text/plain'); if (f) openBulk(await readTextFile(f)); },
-  'bulk-file': async () => { const f = await pickFile('.csv,.tsv,.txt,text/csv,text/plain'); if (!f) return; BULK.text = await readTextFile(f); $('#bulk-text').value = BULK.text; bulkUpdate(); },
+  'bulk-open-file': async () => { const f = await pickFile('.csv,.tsv,.txt,text/csv,text/plain'); if (!f) return; const t = await readCSVFile(f); if (t != null) openBulk(t); },
+  'bulk-file': async () => { const f = await pickFile('.csv,.tsv,.txt,text/csv,text/plain'); if (!f) return; const t = await readCSVFile(f); if (t == null || !BULK) return; BULK.text = t; $('#bulk-text').value = BULK.text; bulkUpdate(); },
   'bulk-go': () => bulkGo(),
 };
 function scAddOpt(i) { const inp = $(`[data-scnew="${CSS.escape(String(i))}"]`); const l = inp?.value.trim(); if (!l) return; const f = SC.fields[i]; f.options ||= []; if (!f.options.some(o => norm(o.label) === norm(l))) f.options.push({ id: uid(), label: l, color: PALETTE[f.options.length % PALETTE.length] }); renderSchema(); $(`[data-scnew="${CSS.escape(String(i))}"]`)?.focus(); }

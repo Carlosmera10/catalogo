@@ -44,11 +44,14 @@ Los datos se guardan **solo en el dispositivo** (IndexedDB del navegador). Para 
 Todas las apps de `carlosmera10.github.io` comparten el almacenamiento del navegador, así que esta app se protege también por las demás:
 
 - **Datos de fuera, siempre limpios.** Las copias `.json`, los CSV, lo guardado en el navegador y lo que se escribe pasan por el bloque `SEGURIDAD` de `index.html`: identificadores, tipos, colores, fechas, números, enlaces e imágenes se validan; lo que no cumple se descarta. Todo texto se pinta escapado.
-- **Enlaces** solo `http`, `https` o `mailto`; **imágenes** solo `http(s)` o fotos propias (`data:image/…`).
+- **Enlaces** solo `http`, `https` o `mailto`; **imágenes** solo `http(s)` de internet o fotos propias (`data:image/…`). Nunca direcciones de tu red local (router, NAS, `localhost`…), para que una ficha no pueda mandar órdenes a esos aparatos.
+- **Imágenes de otras webs en lo que importas:** al restaurar una copia o importar un catálogo, la app avisa de cuántas imágenes vienen de otras webs (y de cuáles) y te deja quitarlas, porque cada vez que se muestran esa web sabe tu IP y cuándo abres la app.
+- **Tamaños máximos** al importar (archivo .json hasta 250 MB, CSV hasta 50 MB; hasta 200 catálogos, 300 campos, 2000 opciones por campo y 500 vistas), para que un archivo desmesurado no deje la app colgada en cada arranque.
 - **Política de seguridad (CSP)** en `<meta>`: solo se ejecuta el script de la propia página (por su huella SHA-256); ninguna conexión a otros sitios (`connect-src 'none'`); sin marcos, formularios ni plugins. Las imágenes por dirección `https:` son la única carga externa, y solo si tú pones esa dirección.
-- **Almacenamiento:** solo su base IndexedDB `catalogo-app` y, de reserva, claves `catalogo-*` en localStorage. No lee claves de otras apps.
-- **CSV para Excel:** los textos que empiezan por `=` `+` `-` `@` llevan un apóstrofo delante para que Excel no los ejecute como fórmula.
+- **Almacenamiento:** solo su base IndexedDB `catalogo-app` y, de reserva, claves `catalogo-*` en localStorage. No lee claves de otras apps. Lo guardado se vuelve a limpiar al arrancar, por si otra app del dominio lo hubiera tocado.
+- **Service worker:** solo atiende su carpeta `/catalogo/` y, sin conexión, solo lee de su propia caché.
+- **CSV para Excel:** los textos que empiezan por `=` `+` `-` `@` (también con espacios delante o en su versión de ancho completo `＝＋－＠`), tabulador o salto de línea llevan un apóstrofo delante para que Excel no los ejecute como fórmula. Al volver a importar ese CSV, el apóstrofo se quita.
 - No se deja abrir dentro de un marco de otra web, y no envía la dirección de la app a otros sitios (`no-referrer`).
-- Sin librerías externas, sin secretos en el código ni en el historial.
+- Sin librerías externas, sin secretos en el código ni en el historial (la prueba busca también claves con formato de Habitica). Las acciones de GitHub de las pruebas van fijadas por su huella (SHA) y solo pueden leer el repositorio.
 
 **Si cambias el código de `index.html`:** ejecuta `node tools/actualizar-csp.mjs` (si no, el navegador bloqueará el script y la app no arrancará) y después `npm test`.

@@ -4,7 +4,10 @@
 //   - no se ejecuta ningún código inyectado;
 //   - no se puede leer el token de otra app del dominio (habitos_v1_hab);
 //   - la política de seguridad (CSP) no rompe la app ni avisa de bloqueos;
-//   - el CSV exportado neutraliza las fórmulas.
+//   - el CSV exportado neutraliza las fórmulas;
+//   - las imágenes de otras webs de un archivo importado se avisan y se pueden quitar;
+//   - las imágenes que apuntan a tu red local (router, NAS…) se descartan;
+//   - sin conexión, la app sale de su propia caché.
 // Uso:  node tests/navegador.mjs        (necesita Playwright: npm i -D playwright)
 import http from 'node:http';
 import fs from 'node:fs';
@@ -62,6 +65,8 @@ function maliciousBackup() {
     items: [
       { id: 'i1', created: '2026-01-01T00:00:00Z', updated: '2026-01-01T00:00:00Z', values: { f1: 'Uno', f4: `javascript:${P('url')}`, [badField]: 'o1', f6: 5, f7: `javascript:${P('img')}` } },
       { id: `i2"><img src=x onerror="${P('id-ficha')}">`, created: 'x', updated: 'x', values: { f1: 'Dos', f4: 'https://example.org/ok', f5: `<img src=x onerror="${P('fecha-valor')}">` } },
+      { id: 'i3', values: { f1: 'Tres', f7: 'https://rastreo.example/pixel.gif?quien=yo' } },
+      { id: 'i4', values: { f1: 'Cuatro', f7: 'http://192.168.1.1/cgi-bin/reboot.png' } },
     ],
     views: [{ id: `v1"><img src=x onerror="${P('id-vista')}">`, name: 'Vista', search: '', facets: {}, adv: null, advOn: true, facetJoin: 'AND' }],
     settings: {},
@@ -90,6 +95,8 @@ try {
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('pageerror', e => errors.push(String(e)));
   page.on('request', r => { const u = r.url(); if (!u.startsWith(base) && !u.startsWith('data:') && !u.startsWith('blob:')) external.push(u); });
+  // Cualquier intento de llegar a la web «de rastreo» o al router de casa queda apuntado y se corta
+  await ctx.route(/rastreo\.example|192\.168\.1\.1/, r => { external.push(r.request().url()); r.abort(); });
   await page.addInitScript(tok => {
     localStorage.setItem('habitos_v1_hab', tok);
     document.addEventListener('securitypolicyviolation', e => (window.__csp = window.__csp || []).push(e.violatedDirective + ' ' + e.blockedURI));
@@ -138,6 +145,10 @@ try {
   await page.click('[data-act="menu"]'); await page.click('[data-act="io"]');
   const [fc] = await Promise.all([page.waitForEvent('filechooser'), page.click('[data-act="imp-json"]')]);
   await fc.setFiles(bad);
+  await page.waitForSelector('#dlg-root h3:has-text("Imágenes de otras webs")');
+  ok(await page.locator('#dlg-root .dmsg b', { hasText: 'rastreo.example' }).count() === 1 && await page.locator('#dlg-root .dmsg', { hasText: '192.168' }).count() === 0, 'Avisa de la imagen de otra web (y la de la red local ni siquiera llega)');
+  await page.click('[data-dlgb="2"]'); // Quitarlas
+  await page.waitForSelector('#dlg-root h3:has-text("Copia de seguridad")');
   await page.click('[data-dlgb="2"]'); // Reemplazar todo
   await page.waitForTimeout(400);
   // pasear por todas las pantallas donde aparecen esos datos
@@ -185,7 +196,29 @@ try {
   await pSW.goto(base); await pSW.waitForSelector('.card');
   const swOk = await pSW.evaluate(() => Promise.race([navigator.serviceWorker.ready.then(r => !!r.active), new Promise(r => setTimeout(() => r(false), 5000))]));
   ok(swOk, 'El service worker (modo sin conexión) se registra con la CSP');
+  // Otra «app» del dominio deja en SU caché una página falsa de Catálogo: sin conexión no debe usarse
+  await pSW.evaluate(async b => { const c = await caches.open('otra-app-v1'); await c.put(b + 'otra-pagina.html', new Response('<p id=trampa>falsa</p>', { headers: { 'content-type': 'text/html' } })); }, base);
+  await pSW.reload(); await pSW.waitForSelector('.card');
+  await ctxSW.setOffline(true);
+  await pSW.goto(base + 'otra-pagina.html'); await pSW.waitForSelector('.card', { timeout: 5000 }).catch(() => { });
+  ok(await pSW.locator('.card').count() > 0 && await pSW.locator('#trampa').count() === 0, 'Sin conexión la app abre desde su propia caché, no desde la de otra app');
   await ctxSW.close();
+
+  // 4d) Importar un catálogo con imagen de otra web y elegir «Conservarlas»: se muestra (lo decide el usuario)
+  const ctxK = await browser.newContext({ serviceWorkers: 'block' });
+  const pK = await ctxK.newPage();
+  await ctxK.route('https://rastreo.example/**', r => r.fulfill({ status: 200, contentType: 'image/png', body: fs.readFileSync(path.join(ROOT, 'icon-192.png')) }));
+  await pK.goto(base); await pK.waitForSelector('.card');
+  const one = path.join(tmp, 'catalogo.json');
+  fs.writeFileSync(one, JSON.stringify({ app: 'catalogo', catalog: { name: 'Con foto', fields: [{ id: 'n', name: 'Nombre', type: 'text' }, { id: 'p', name: 'Foto', type: 'image' }], items: [{ id: 'a', values: { n: 'A', p: 'https://rastreo.example/a.png' } }] } }));
+  await pK.click('[data-act="menu"]'); await pK.click('[data-act="io"]');
+  const [fk] = await Promise.all([pK.waitForEvent('filechooser'), pK.click('[data-act="imp-json"]')]);
+  await fk.setFiles(one);
+  await pK.waitForSelector('#dlg-root h3:has-text("Imágenes de otras webs")');
+  await pK.click('[data-dlgb="1"]'); // Conservarlas
+  await pK.waitForSelector('.card img');
+  ok((await pK.locator('.card img').getAttribute('src')) === 'https://rastreo.example/a.png', 'Si eliges «Conservarlas», la imagen se mantiene');
+  await ctxK.close();
 
   // 5) Abrir la app dentro de un marco (clickjacking): no debe mostrarse
   const page2 = await ctx.newPage();

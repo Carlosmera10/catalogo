@@ -34,6 +34,7 @@ ok(ss.join(' ') === want.join(' '), 'La huella SHA-256 coincide con el script ac
 for (const [d, v] of [['connect-src', "'none'"], ['object-src', "'none'"], ['base-uri', "'none'"], ['form-action', "'none'"], ['frame-src', "'none'"], ['font-src', "'none'"], ['media-src', "'none'"]])
   ok(csp[d]?.join(' ') === v, `${d} ${v}`);
 for (const [d, v] of [['manifest-src', "'self'"], ['worker-src', "'self'"]]) ok(csp[d]?.join(' ') === v, `${d} ${v}`);
+ok(csp['style-src']?.join(' ') === "'unsafe-inline'", "style-src solo estilos escritos en la propia página (sin hojas de estilo de fuera)");
 ok(JSON.stringify(csp['img-src']) === JSON.stringify(["'self'", 'data:', 'https:']), "img-src 'self' data: https: (fotos propias y direcciones de imagen que pongas tú)");
 ok(!/unsafe-eval|\*/.test(cspM?.[1] || ''), 'Sin unsafe-eval ni comodines *');
 ok(/<meta name="referrer" content="no-referrer">/.test(html), 'No se envía la dirección de la app a otros sitios (referrer)');
@@ -77,6 +78,20 @@ const urls = [...(html + sw + manifest).matchAll(/https?:\/\/[^\s"'`<>)]+/g)].ma
 ok(urls.every(u => /^https:\/\/…/.test(u) || u === 'https://'), 'No hay direcciones de otros dominios en el código', urls.join(' '));
 ok(/url\.origin !== location\.origin/.test(sw) && /url\.pathname\.startsWith\(SCOPE\)/.test(sw), 'El service worker solo atiende archivos de su carpeta');
 ok(/k\.startsWith\("catalogo-"\)/.test(sw) && !/caches\.delete\((?!k\))/.test(sw), 'El service worker solo borra sus propias cachés');
+ok(!/caches\.match\(/.test(sw) && /caches\.open\(CACHE\)\.then\(c => c\.match\(/.test(sw), 'Sin conexión, el service worker solo lee de su propia caché (no de las de otras apps)');
+ok(/^const CACHE = "catalogo-v\d+";$/m.test(sw), 'La caché del service worker tiene nombre propio y versión');
+
+ok(/if \(f\.size > MAX\.fileJSON\)/.test(js) && /f\.size > MAX\.fileCSV/.test(js) && !/openBulk\(await readTextFile/.test(js), 'Los archivos que se importan tienen un tamaño máximo');
+ok(/if \(!await askImages\(clean\.catalogs\)\) return;/.test(js) && /if \(!await askImages\(\[c\]\)\) return;/.test(js), 'Al importar, se avisa de las imágenes de otras webs antes de mostrarlas');
+
+/* 3b. Código de terceros */
+sec('Código de terceros');
+const wf = read('.github/workflows/seguridad.yml');
+const uses = [...wf.matchAll(/uses:\s*(\S+)/g)].map(m => m[1]);
+ok(uses.length > 0 && uses.every(u => /^actions\/[\w-]+@[0-9a-f]{40}$/.test(u)), 'Las acciones de GitHub van fijadas por su huella (SHA) y son las oficiales de GitHub', uses.join(' '));
+ok(/^permissions:\s*\n\s+contents: read\s*$/m.test(wf) && !/secrets\./.test(wf), 'El flujo de GitHub solo puede leer el repositorio y no usa secretos');
+ok(/playwright@\d+\.\d+\.\d+/.test(wf) && /--ignore-scripts/.test(wf), 'Playwright (solo para las pruebas) con versión exacta y sin scripts de instalación');
+ok(!fs.existsSync(path.join(ROOT, 'package-lock.json')) && !/"(dependencies|devDependencies)"/.test(read('package.json')), 'La app no tiene dependencias (nada de npm llega a la web)');
 
 /* 4. Almacenamiento */
 sec('Almacenamiento del navegador');
@@ -89,24 +104,30 @@ ok(!/habitos|habitica/i.test(js), 'No menciona ni lee datos de Hábitos/Habitica
 
 /* 5. Secretos */
 sec('Secretos (código, repositorio e historial de git)');
-const SECRET = /(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[ousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abp]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(api[_-]?key|token|secret|passw(or)?d|contraseña)\s*[:=]\s*['"][^'"\s]{12,}['"])/i;
+// Las claves de Habitica (x-api-user / x-api-key) son UUID: también se buscan.
+const SECRET = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[ousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abp]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(api[_-]?key|token|secret|passw(or)?d|contraseña)\s*[:=]\s*['"][^'"\s]{12,}['"])/i;
 let tracked = [];
 try { tracked = execSync('git ls-files', { cwd: ROOT, encoding: 'utf8' }).split('\n').filter(Boolean); } catch (e) { tracked = ['index.html', 'sw.js', 'app.webmanifest', 'README.md']; }
-const hits = tracked.filter(f => !/\.(png|jpe?g|webp|ico)$/i.test(f) && f !== 'tests/seguridad.mjs' && SECRET.test(fs.readFileSync(path.join(ROOT, f), 'utf8')));
+const hits = tracked.filter(f => !/\.(png|jpe?g|webp|ico)$/i.test(f) && SECRET.test(fs.readFileSync(path.join(ROOT, f), 'utf8')));
 ok(hits.length === 0, 'Ningún archivo del repositorio contiene tokens, claves o contraseñas', hits.join(', '));
 try {
   const shallow = execSync('git rev-parse --is-shallow-repository', { cwd: ROOT, encoding: 'utf8' }).trim();
-  const hist = execSync("git log -p --all -- . ':(exclude)tests/seguridad.mjs'", { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 28 });
+  const hist = execSync('git log -p --all --text', { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 28 });
   const m = hist.match(SECRET);
   ok(!m, `Tampoco en el historial de git${shallow === 'true' ? ' (copia parcial del historial)' : ''}`, m?.[0]);
+  const names = execSync('git log --all --name-only --format=', { cwd: ROOT, encoding: 'utf8' }).split('\n').filter(Boolean);
+  const bad = [...new Set(names.filter(f => /(^|\/)(\.env(\..*)?|.*\.(pem|key|p12|pfx)|id_rsa.*|credentials.*|secrets?\..*|\.npmrc)$/i.test(f)))];
+  ok(bad.length === 0, 'Nunca se ha subido un archivo de credenciales (.env, .pem, id_rsa…)', bad.join(', '));
 } catch (e) { console.log('⏭  Sin git: no se revisa el historial'); }
+const uuidDemo = ['3f2a9c1e', '7b4d', '4e8a', '9c2f', '1a2b3c4d5e6f'].join('-');
+ok(SECRET.test(uuidDemo) && SECRET.test('ghp_' + 'a'.repeat(36)), 'El detector de secretos reconoce claves de Habitica (UUID) y tokens de GitHub');
 
 /* 6. Prueba del bloque SEGURIDAD con datos maliciosos */
 sec('Limpieza de datos (bloque SEGURIDAD de index.html)');
 const a = js.indexOf('/* ========== Utilidades'), b = js.indexOf('/* ===== SEGURIDAD-FIN');
 ok(a > 0 && b > a, 'Encuentro el bloque SEGURIDAD');
 const ctx = vm.createContext({ URL, console });
-vm.runInContext(js.slice(a, b) + '\n;globalThis.T = { esc, safeUrl, safeImg, safeColor, csvCell, unprotectCell, isId, sanState, sanCatalog, sanValue, uid };', ctx);
+vm.runInContext(js.slice(a, b) + '\n;globalThis.T = { esc, safeUrl, safeImg, safeColor, csvCell, unprotectCell, isId, sanState, sanCatalog, sanValue, uid, privateHost, externalImages, stripExternalImages, MAX };', ctx);
 const T = ctx.T;
 const protoBefore = Object.getOwnPropertyNames(Object.prototype).length;
 
@@ -121,6 +142,26 @@ ok(T.safeImg('data:image/jpeg;base64,/9j/4AAQ') === 'data:image/jpeg;base64,/9j/
 ok(T.safeColor('red"><img>') === T.safeColor(null) && T.safeColor('#1f6f5c') === '#1f6f5c' && T.safeColor('url(x)') !== 'url(x)', 'safeColor() solo deja colores #hex');
 ok(T.csvCell('=HYPERLINK("http://x")') === `"'=HYPERLINK(""http://x"")"` && T.csvCell('+1') === "'+1" && T.csvCell('-cmd') === "'-cmd" && T.csvCell('@SUM(A1)') === "'@SUM(A1)" && T.csvCell('\tx') === "'\tx" && T.csvCell('Catan') === 'Catan' && T.csvCell('a;b') === '"a;b"', 'csvCell() pone apóstrofo delante de = + - @ y tabulador');
 ok(T.unprotectCell("'=x") === '=x' && T.unprotectCell("'hola") === "'hola", 'unprotectCell() solo quita el apóstrofo protector');
+const tricky = [' =1+1', '\u00a0=1+1', '\u3000@SUM(A1)', '\uff1dHYPERLINK("http://x")', '\uff0b1', '\uff0d1', '\uff20x', '\n=1', '\r=1', '  -2+3'];
+ok(tricky.every(x => T.csvCell(x).replace(/^"/, '').startsWith("'")), 'csvCell() también protege fórmulas tras espacios y con signos de ancho completo (＝＋－＠)', tricky.filter(x => !T.csvCell(x).replace(/^"/, '').startsWith("'")).map(JSON.stringify).join(' '));
+ok(tricky.every(x => T.unprotectCell(T.csvCell(x).replace(/^"|"$/g, '').replace(/""/g, '"')) === x), 'Exportar y volver a importar devuelve el texto original');
+ok(['Catan', '7 Wonders', "'hola", 'a-b', 'x=y'].every(x => !T.csvCell(x).startsWith("'") || x.startsWith("'")), 'Los textos normales no se tocan');
+ok(T.csvCell('a,b') === '"a,b"', 'Celdas con coma van entre comillas (por si el Excel usa coma)');
+
+const privImgs = ['http://192.168.1.1/x.png', 'http://10.0.0.5/a.jpg', 'http://127.0.0.1/a.png', 'http://localhost:8080/a.png', 'http://router/a.png', 'http://nas.local/a.jpg', 'http://[::1]/a.png', 'http://[fe80::1]/a.png', 'http://172.20.0.1/a.png', 'http://169.254.169.254/latest', 'http://2130706433/a.png', 'http://0x7f.1/a.png', 'https://user:pass@example.org/a.png', 'https://example.org/' + 'a'.repeat(2100)];
+const okPriv = privImgs.filter(u => T.safeImg(u) !== '');
+ok(okPriv.length === 0, 'safeImg() rechaza direcciones de tu red local o del propio equipo, con usuario/contraseña o kilométricas', okPriv.join(' | '));
+ok(T.safeImg('https://172.32.0.1/a.png') !== '' && T.safeImg('https://8.8.8.8/a.png') !== '' && T.safeImg('https://[2001:db8::1]/a.png') !== '', 'safeImg() sí acepta direcciones públicas');
+ok(T.safeImg('data:image/jpeg;base64,' + 'A'.repeat(T.MAX.imgData)) === '', 'safeImg() rechaza fotos incrustadas gigantes (más de 3 MB)');
+
+const extC = T.sanCatalog({ fields: [{ id: 'n', name: 'Nombre', type: 'text' }, { id: 'p', name: 'Foto', type: 'image' }], items: [{ id: 'a', values: { n: 'A', p: 'https://rastreo.example/pixel.gif' } }, { id: 'b', values: { n: 'B', p: 'data:image/png;base64,iVBORw0KGgo=' } }, { id: 'c', values: { n: 'C', p: 'https://otra.example/x.png' } }] });
+const ext = T.externalImages([extC]);
+ok(ext.n === 2 && ext.hosts.join(',') === 'rastreo.example,otra.example', 'externalImages() cuenta las imágenes de otras webs y dice de qué webs son');
+T.stripExternalImages([extC]);
+ok(!extC.items[0].values.p && !extC.items[2].values.p && extC.items[1].values.p.startsWith('data:image/png') && extC.items[0].values.n === 'A', 'stripExternalImages() quita solo esas imágenes y conserva las fotos propias y lo demás');
+
+const big = T.sanState({ catalogs: Array.from({ length: T.MAX.catalogs + 5 }, (_, i) => ({ id: 'c' + i, fields: Array.from({ length: i ? 1 : T.MAX.fields + 50 }, (_, j) => ({ id: 'f' + j, name: 'F', type: j === 1 ? 'select' : 'text', options: j === 1 ? Array.from({ length: T.MAX.options + 10 }, (_, k) => ({ id: 'o' + k, label: 'O' })) : undefined })), items: [], views: i ? [] : Array.from({ length: T.MAX.views + 10 }, (_, k) => ({ id: 'v' + k, name: 'V' })) })) });
+ok(big.catalogs.length === T.MAX.catalogs && big.catalogs[0].fields.length === T.MAX.fields && big.catalogs[0].fields[1].options.length === T.MAX.options && big.catalogs[0].views.length === T.MAX.views, 'Archivos desmesurados se recortan (catálogos, campos, opciones, vistas): no pueden colgar la app');
 ok(!T.isId('__proto__') && !T.isId('constructor') && !T.isId('a"b') && !T.isId('') && T.isId(T.uid()), 'isId() rechaza __proto__, comillas y vacíos');
 
 const IMG = '<img src=x onerror=alert(1)>';

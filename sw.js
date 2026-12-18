@@ -2,9 +2,10 @@
 // - Primero intenta descargar de internet (así siempre ves la última versión);
 //   solo si no hay conexión usa la copia guardada.
 // - Solo atiende archivos de su propia carpeta (/catalogo/), nunca los de otras apps del dominio.
-// - Solo toca sus propias cachés (las que empiezan por «catalogo-»).
+// - Solo toca sus propias cachés (las que empiezan por «catalogo-») y, sin conexión, solo lee
+//   de la suya: nunca de las cachés de otras apps del dominio.
 // - Si cambias este archivo, sube antes el número de CACHE.
-const CACHE = "catalogo-v3";
+const CACHE = "catalogo-v4";
 const FILES = ["./", "index.html", "app.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-512.png"];
 const SCOPE = new URL(self.registration.scope).pathname;
 
@@ -31,6 +32,6 @@ self.addEventListener("fetch", e => {
         if (res.ok && res.type === "basic") { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
         return res;
       })
-      .catch(() => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match("index.html")))
+      .catch(() => caches.open(CACHE).then(c => c.match(req, { ignoreSearch: true }).then(r => r || c.match("index.html"))))
   );
 });

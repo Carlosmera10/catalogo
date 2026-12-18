@@ -1,4 +1,7 @@
 # Pasa las pruebas de seguridad cada vez que se sube algo a GitHub.
+# Las acciones van fijadas por su huella (commit SHA), no por etiqueta: una etiqueta se puede
+# mover a otro código; la huella no. Este flujo solo puede leer el repositorio (no publica nada)
+# y no usa ningún secreto.
 name: Seguridad
 on: [push, pull_request]
 permissions:
@@ -7,13 +10,14 @@ jobs:
   pruebas:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - run: node tools/actualizar-csp.mjs --comprobar
       - run: node tests/seguridad.mjs
-      - run: npm install --no-save playwright@1 && npx playwright install --with-deps chromium
+      - run: npm install --no-save --ignore-scripts playwright@1.66.1 && npx playwright install --with-deps chromium
       - run: node tests/navegador.mjs
